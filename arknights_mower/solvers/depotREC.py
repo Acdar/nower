@@ -33,6 +33,11 @@ from ..utils.resource_pkg import resource_pkg_path, resource_ui_path
 
 _DEPOT_ITEM_ROWS = (144, 430, 715)
 _DEPOT_PAGE_ROWS = slice(140, 990)
+_DEPOT_LABEL_EDGE_MARGIN = 32
+_DEPOT_EDGE_MAX_STROKE_AREA = 512
+_DEPOT_MAX_SCROLL = 800
+_DEPOT_SCROLL_PEAK_GAP = 8
+_DEPOT_MIN_SCROLL_SCORE = 0.9
 
 
 def 导入_数字模板():
@@ -67,8 +72,25 @@ def _color_templates(directory, classes):
             continue
         if icon is not None:
             icon = cv2.resize(icon, (213, 213))
-            templates.append((name, icon[40:173, 40:173]))
+            template = icon[40:173, 40:173] * _COLOR_ICON_MASK[:, :, None]
+            templates.append((name, template, cv2.norm(template)))
     return templates
+
+
+def _color_scores(region, templates, window_norms=None):
+    scores = []
+    for name, template, norm in templates:
+        if window_norms is None or norm == 0:
+            result = cv2.matchTemplate(
+                region, template, cv2.TM_CCORR_NORMED, mask=_COLOR_ICON_MASK
+            )
+            score = cv2.minMaxLoc(result)[1]
+        else:
+            dots = cv2.matchTemplate(region, template, cv2.TM_CCORR)
+            score = (dots / window_norms).max() / norm
+        if np.isfinite(score):
+            scores.append((score, name))
+    return sorted(scores, reverse=True)
 
 
 def _refine_item_color(item, predicted, classes):
@@ -81,18 +103,22 @@ def _refine_item_color(item, predicted, classes):
             root / ("public" if (root / "public/depot").is_dir() else "dist") / "depot"
         )
     templates = _color_templates(directory, tuple(classes))
-    if not any(name == predicted for name, _ in templates):
+    if not any(name == predicted for name, _, _ in templates):
         return predicted
     region = item[32:181, 32:181]
-    scores = []
-    for name, template in templates:
-        result = cv2.matchTemplate(
-            region, template, cv2.TM_CCORR_NORMED, mask=_COLOR_ICON_MASK
-        )
-        score = cv2.minMaxLoc(result)[1]
-        if np.isfinite(score):
-            scores.append((score, name))
-    scores.sort(reverse=True)
+    # 每个位移只计算一次遮罩内的 RGB 平方和，供所有模板归一化。
+    power = np.einsum("ijk,ijk->ij", region, region, dtype=np.float32)
+    energy = cv2.matchTemplate(power, _COLOR_ICON_MASK.astype(np.float32), cv2.TM_CCORR)
+    # 某个位移近乎全黑时，平方和对浮点舍入敏感，沿用带遮罩的匹配。
+    window_norms = None
+    if energy.min() > 0.01 * power.sum():
+        window_norms = np.sqrt(energy.astype(np.float64))
+    scores = _color_scores(region, templates, window_norms)
+    if window_norms is not None and len(scores) >= 2:
+        best, second = scores[0][0], scores[1][0]
+        # 分数或领先差值接近判定门槛时，由原有匹配结果决定物品名称。
+        if abs(best - 0.98) <= 1e-4 or abs(best - second - 0.025) <= 1e-4:
+            scores = _color_scores(region, templates)
     if len(scores) < 2 or scores[0][0] < 0.98:
         return predicted
     # 同图标的周年与感谢庆典凭证保留原模型结果，不用名称排序打破并列。
@@ -106,7 +132,6 @@ def _same_depot_icon_positions(before, after):
     right = before.shape[1] - search
     matched = False
     for y in _DEPOT_ITEM_ROWS:
-        # 只比较图标主体，避开下方的数量和有效期提示。
         rows = slice(y - 74, y + 24)
         for x in range(search, right, 234):
             end = min(x + 234, right)
@@ -126,23 +151,91 @@ def _same_depot_icon_positions(before, after):
     return matched
 
 
-def _same_depot_labels(before, after):
+def _same_depot_labels(before, after, *, edge_margin=0, unwarped_before=None):
     def label_bands(frame):
         return np.concatenate([frame[y + 39 : y + 134] for y in _DEPOT_ITEM_ROWS])
 
     def strokes(labels):
         # 提取数量和有效期的浅色笔画，滤掉大面积背景亮度变化。
         contrast = cv2.morphologyEx(labels, cv2.MORPH_TOPHAT, np.ones((7, 7), np.uint8))
-        return cv2.inRange(labels, 195, 255) & cv2.inRange(contrast, 40, 255)
+        bright = cv2.inRange(labels, 195, 255)
+        mask = bright & cv2.inRange(contrast, 40, 255)
+        if edge_margin:
+            # 去除连到大片亮背景的边缘像素，保留面积较小的细长横笔。
+            _, components, stats, _ = cv2.connectedComponentsWithStats(bright)
+            small = (stats[:, cv2.CC_STAT_AREA] <= _DEPOT_EDGE_MAX_STROKE_AREA).astype(
+                np.uint8
+            ) * 255
+            for edge in (slice(0, edge_margin), slice(-edge_margin, None)):
+                mask[:, edge] &= small[components[:, edge]]
+        return mask
 
     first = label_bands(before)
     second = label_bands(after)
     changed = cv2.inRange(cv2.absdiff(first, second), 50, 255)
     if not cv2.countNonZero(changed):
         return True
-    changed &= strokes(first) | strokes(second)
+    evidence = strokes(first) | strokes(second)
+    if unwarped_before is not None:
+        # 插值可能压暗细笔画，原帧中的笔画位置仍需参与差异检查。
+        evidence |= strokes(label_bands(unwarped_before))
+    changed &= evidence
     local_change = cv2.boxFilter(changed // 255, cv2.CV_16U, (16, 16), normalize=False)
     return local_change.max() < 24
+
+
+def _depot_scroll_block_scores(before, after):
+    block_matches = []
+    for y in _DEPOT_ITEM_ROWS:
+        rows = slice(y - 56, y + 26)
+        for x in range(148, before.shape[1] - 110, 234):
+            # 用图标主体匹配位移，数量和有效期留到候选复核。
+            anchor = before[rows, x : x + 110]
+            if anchor.std() < 8:
+                continue
+            span = min(_DEPOT_MAX_SCROLL, x - _DEPOT_LABEL_EDGE_MARGIN)
+            search = after[rows, x - span : x + 110]
+            scores = cv2.matchTemplate(search, anchor, cv2.TM_CCOEFF_NORMED)[0]
+            if scores.max() >= _DEPOT_MIN_SCROLL_SCORE:
+                # 该块已滑出画面的位移没有对应区域，用相关系数范围外的值标记。
+                block_matches.append(
+                    np.pad(scores, (_DEPOT_MAX_SCROLL - span, 0), constant_values=-2)
+                )
+    return np.stack(block_matches) if block_matches else None
+
+
+def _depot_scroll_candidates(scores, supported, *, strongest_only):
+    votes = np.count_nonzero(supported, axis=0)
+    eligible = votes > 0
+    if strongest_only:
+        # 按仍可重叠的图标块比较支持率，允许一块证据缺失。
+        available = np.count_nonzero(scores >= -1, axis=0)
+        strength = votes / np.maximum(available, 1)
+        eligible &= votes + 1 >= strength.max() * available
+    positions = np.flatnonzero(eligible)
+    if not positions.size:
+        return []
+    peaks = np.split(
+        positions, np.flatnonzero(np.diff(positions) > _DEPOT_SCROLL_PEAK_GAP) + 1
+    )
+    if len(peaks) > 8:
+        return None
+
+    # 先按支持块数选峰内位置，再用相关分数打破平局；不同峰交给标签校验。
+    rank = votes + (scores * supported).sum(axis=0) / (len(scores) + 1)
+    candidates = []
+    for peak in peaks:
+        position = int(peak[rank[peak].argmax()])
+        correction = 0.0
+        if 0 < position < _DEPOT_MAX_SCROLL:
+            left, center, right = scores[
+                supported[:, position], position - 1 : position + 2
+            ].mean(axis=0)
+            curvature = left - 2 * center + right
+            if curvature < 0:
+                correction = float(np.clip((left - right) / (2 * curvature), -0.5, 0.5))
+        candidates.append((_DEPOT_MAX_SCROLL - position, correction))
+    return candidates
 
 
 def 识别空物品(物品灰):
@@ -345,6 +438,32 @@ class depotREC(SceneGraphSolver):
             return False
         return True
 
+    def _wait_for_depot_page(self, deadline: float) -> np.ndarray:
+        deadline = min(deadline, monotonic() + 5)
+        previous = None
+        while monotonic() < deadline:
+            scene = self.scene()
+            if monotonic() >= deadline:
+                break
+            if scene in self.waiting_scene:
+                previous = None
+            elif scene == Scene.DEPOT and self._category_selected(self._category_x):
+                frame = self.recog.img
+                current = self.recog.gray[_DEPOT_PAGE_ROWS]
+                if previous is not None and (
+                    np.array_equal(previous, current)
+                    or (
+                        _same_depot_icon_positions(previous, current)
+                        and _same_depot_labels(previous, current)
+                    )
+                ):
+                    return frame.copy()
+                previous = current
+            else:
+                raise _DepotScanIncomplete
+            self.sleep(min(0.2, max(0, deadline - monotonic())))
+        raise _DepotScanIncomplete
+
     def transition(self, report_progress=None) -> bool:
         self.结果字典 = {}
         self._seen_names = set()
@@ -454,48 +573,85 @@ class depotREC(SceneGraphSolver):
         )
 
     @staticmethod
-    def _same_depot_view(before, after):
+    def _depot_motion(before, after, direction):
+        """Return zero, movement in the requested direction, or None if uncertain."""
         before = cv2.cvtColor(before[_DEPOT_PAGE_ROWS], cv2.COLOR_RGB2GRAY)
         after = cv2.cvtColor(after[_DEPOT_PAGE_ROWS], cv2.COLOR_RGB2GRAY)
         if np.array_equal(before, after):
-            return True
-        old_view, new_view = before[:810], after[:810]
-        if np.mean(cv2.absdiff(old_view, new_view)) >= 0.5:
-            if min(np.std(old_view), np.std(new_view)) < 5:
-                return False
-            # 边界处的背景和物品特效仍会变化，先比较原位置的整体内容。
-            score = cv2.matchTemplate(old_view, new_view, cv2.TM_CCOEFF_NORMED)[0, 0]
-            if score < 0.995 and not _same_depot_icon_positions(old_view, new_view):
-                return False
-        return _same_depot_labels(before, after)
-
-    @staticmethod
-    def _depot_scroll_distance(before, after):
-        before = cv2.cvtColor(before[_DEPOT_PAGE_ROWS], cv2.COLOR_RGB2GRAY)
-        after = cv2.cvtColor(after[_DEPOT_PAGE_ROWS], cv2.COLOR_RGB2GRAY)
-        template = before[:, 900:1400]
-        if np.std(template) < 5:
-            raise _DepotScanIncomplete
-        search = after[:, 100:1400]
-        scores = cv2.matchTemplate(search, template, cv2.TM_CCOEFF_NORMED)[0]
-        best_score = float(scores.max())
-        if best_score < 0.9:
-            raise _DepotScanIncomplete
-        # 背景变化可能使正确位移略低于重复图标的最高分。
-        near_best = np.flatnonzero(scores >= max(0.9, best_score - 0.005))
-        peaks = np.split(near_best, np.flatnonzero(np.diff(near_best) > 8) + 1)
-        if len(peaks) > 8:
-            raise _DepotScanIncomplete
-        candidates = [800 - peak[scores[peak].argmax()] for peak in peaks]
+            return 0
+        if direction > 0:
+            before, after = cv2.flip(before, 1), cv2.flip(after, 1)
+        scores = _depot_scroll_block_scores(before, after)
+        if scores is None:
+            return None
+        supported = scores >= np.maximum(
+            _DEPOT_MIN_SCROLL_SCORE, scores.max(axis=1, keepdims=True) - 0.03
+        )
+        candidates = _depot_scroll_candidates(scores, supported, strongest_only=True)
+        if not candidates:
+            return None
         width = after.shape[1]
+
+        def confirms_offset(candidate):
+            # 确认零位移时，复核两帧同位置的图标，包括投票阶段没有匹配的区域。
+            if candidate == 0 and not _same_depot_icon_positions(before, after):
+                return False
+            return _same_depot_labels(
+                before[:, candidate:],
+                after[:, : width - candidate],
+                edge_margin=_DEPOT_LABEL_EDGE_MARGIN if candidate else 0,
+            )
+
         matched = [
-            candidate
-            for candidate in candidates
-            if _same_depot_labels(before[:, candidate:], after[:, : width - candidate])
+            candidate for candidate, _ in candidates if confirms_offset(candidate)
         ]
-        if len(matched) != 1 or matched[0] == 0:
-            raise _DepotScanIncomplete
-        return int(matched[0])
+        if not matched:
+            # 被投票筛掉的有效峰仍可在回退时否决歧义。
+            local_maxima = cv2.dilate(
+                scores, np.ones((1, 2 * _DEPOT_SCROLL_PEAK_GAP + 1), np.uint8)
+            )
+            peak_support = (scores >= _DEPOT_MIN_SCROLL_SCORE) & (
+                scores == local_maxima
+            )
+            all_peaks = _depot_scroll_candidates(
+                scores, peak_support, strongest_only=False
+            )
+            if all_peaks is None:
+                return None
+            preferred = {candidate for candidate, _ in candidates}
+            alternatives = [
+                (offset, correction)
+                for offset, correction in all_peaks
+                if all(
+                    abs(offset - candidate) > _DEPOT_SCROLL_PEAK_GAP
+                    for candidate in preferred
+                )
+            ]
+            if len(candidates) + len(alternatives) > 8:
+                return None
+            for candidate, correction in candidates + alternatives:
+                if candidate not in preferred and confirms_offset(candidate):
+                    return None
+                if not candidate or not correction:
+                    continue
+                displacement = candidate - correction
+                aligned = cv2.warpAffine(
+                    before,
+                    np.float32([[1, 0, displacement], [0, 1, 0]]),
+                    (width - candidate, before.shape[0]),
+                    flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                    borderMode=cv2.BORDER_REPLICATE,
+                )
+                if _same_depot_labels(
+                    aligned,
+                    after[:, : width - candidate],
+                    edge_margin=_DEPOT_LABEL_EDGE_MARGIN,
+                    unwarped_before=before[:, candidate:],
+                ):
+                    if candidate not in preferred:
+                        return None
+                    matched.append(candidate)
+        return matched[0] if len(matched) == 1 else None
 
     def _category_frames(self):
         deadline = monotonic() + self.CATEGORY_SCAN_TIMEOUT
@@ -503,14 +659,9 @@ class depotREC(SceneGraphSolver):
         def move(start, movement, *, retry):
             if monotonic() >= deadline:
                 raise _DepotScanIncomplete
-            self.swipe_noinertia(start, movement, retry=retry, capture=True)
-            if (
-                not self._wait_for_depot_ready()
-                or not self._category_selected(self._category_x)
-                or monotonic() >= deadline
-            ):
-                raise _DepotScanIncomplete
-            return self.recog.img.copy()
+            # 抬手后画面可能回弹，只用抬手后的截图确认位置。
+            self.swipe_noinertia(start, movement, retry=retry)
+            return self._wait_for_depot_page(deadline)
 
         frame = self.recog.img
         offset = 0
@@ -519,7 +670,10 @@ class depotREC(SceneGraphSolver):
             for _ in range(self.CATEGORY_SWIPE_LIMIT):
                 distance = (234 if retry else 702) * direction
                 after = move(start, (distance, 0), retry=retry)
-                if self._same_depot_view(frame, after):
+                displacement = self._depot_motion(frame, after, direction)
+                if displacement is None:
+                    raise _DepotScanIncomplete
+                if displacement == 0:
                     if retry:
                         frame = after
                         break
@@ -528,7 +682,7 @@ class depotREC(SceneGraphSolver):
                     continue
                 retry = False
                 if direction < 0:
-                    offset += self._depot_scroll_distance(frame, after)
+                    offset += displacement
                     yield offset, after
                 frame = after
             else:
@@ -537,18 +691,19 @@ class depotREC(SceneGraphSolver):
                 yield offset, frame
 
     def 分类扫描(self, knn模型: vision_np.Knn1Model):
-        seen_columns = set()
+        next_column = 0
         visible_items = 0
         已覆盖物品数 = 0
         for offset, frame in self._category_frames():
             first = max(0, (offset - 58 + 233) // 234)
             last = (offset + 1652) // 234
-            columns = [i for i in range(first, last + 1) if i not in seen_columns]
-            if not columns:
+            if first > next_column:
+                raise _DepotScanIncomplete
+            if last < next_column:
                 continue
-            centers = [188 + 234 * i - offset for i in columns]
+            centers = [188 + 234 * i - offset for i in range(next_column, last + 1)]
             items = self.切图主程序(frame[140:1000], centers)
-            seen_columns.update(columns)
+            next_column = last + 1
             visible_items += len(items)
             for 物品, 物品灰, _ in items:
                 物品名称, 物品数字 = self.匹配物品一次(物品, 物品灰, knn模型)

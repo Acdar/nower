@@ -2,16 +2,18 @@
 
 import copy
 import json
+import logging
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
 
-from arknights_mower.solvers import record
+from arknights_mower.solvers import manual_tasks, record
 from arknights_mower.solvers.garrison import model, runner, solver
 from arknights_mower.solvers.garrison.vision import (
     Frame,
@@ -182,6 +184,81 @@ def test_resume_clicks_reconnect_and_preserves_progress(match):
     assert p == before
 
 
+@pytest.mark.parametrize(("entry", "target"), [("left", "prep"), ("mode", "info")])
+def test_slow_match_entry_waits_for_the_first_playable_frame(
+    monkeypatch, entry, target
+):
+    lobby = frame(entry)
+    ready = frame(target)
+    loading = Frame(None, [], "unknown", False)
+    worker = solver.GarrisonSolver(Mock(), Mock(), {}, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, loading)
+    worker.capture.side_effect = lambda: (
+        ready if solver.time.monotonic() >= 42 else loading
+    )
+    assert worker.start_or_resume(lobby) is ready
+    worker.device.tap.assert_called_once()
+    assert 42 <= solver.time.monotonic() < 43
+
+
+@pytest.mark.parametrize(
+    ("budget", "error"), [(12, solver.GarrisonYield), (70, model.GarrisonError)]
+)
+def test_reconnect_loading_ends_at_deadline_or_timeout(monkeypatch, budget, error):
+    progress = {"match": {"round": 3}}
+    worker = solver.GarrisonSolver(Mock(), Mock(), progress, Mock())
+    loading = Frame(None, [], "unknown", False)
+    replay_unchanged_lobby(monkeypatch, worker, loading)
+    worker._end = budget
+    with pytest.raises(error):
+        worker.start_or_resume(frame("left"))
+    assert min(budget, 60) <= solver.time.monotonic() < min(budget, 60) + 1
+    assert progress == {"match": {"round": 3}}
+    worker.device.tap.assert_called_once()
+
+
+def test_slow_event_entry_reaches_lobby(monkeypatch):
+    terminal, lobby = frame("terminal-tab"), frame("lobby")
+    loading = Frame(None, [], "unknown", False)
+    worker = solver.GarrisonSolver(Mock(), Mock(), {}, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, loading)
+    worker.capture.side_effect = lambda: (
+        lobby if solver.time.monotonic() >= 42 else loading
+    )
+    nav = solver.GarrisonNavigation(worker.device, worker.recog)
+    assert nav.run(lambda: terminal, worker.click, worker.wait) is lobby
+    worker.device.tap.assert_called_once_with(terminal.find("模拟开放中").center)
+
+
+def test_slow_battle_replay_and_return_to_lobby(monkeypatch):
+    confirm = Text("确认", 930, 700, 93, 56)
+    replay = Frame(None, [confirm], "battle-timeout", True)
+    result = Frame(None, [Text("返回主页", 100, 200, 50, 50)], "result", True)
+    loading, lobby = Frame(None, [], "unknown", False), frame("lobby")
+    worker = solver.GarrisonSolver(Mock(), Mock(), {"match": {"round": 1}}, Mock())
+    worker._quick_confirmed = True
+    replay_unchanged_lobby(monkeypatch, worker, loading)
+    worker._end = 120
+
+    def capture():
+        elapsed = solver.time.monotonic()
+        if elapsed >= 84:
+            return lobby
+        if elapsed >= 42 and not worker.progress.get("settlement_counted"):
+            return result
+        return loading
+
+    worker.capture.side_effect = capture
+    monkeypatch.setattr(solver, "save_screenshot_frame", Mock())
+    worker.play(Mock(), replay)
+    assert [c.args[0] for c in worker.device.tap.call_args_list] == [
+        confirm.center,
+        result.find("返回主页").center,
+    ]
+    assert worker.progress["attempts"] == 1
+    assert 84 <= solver.time.monotonic() < 85
+
+
 @pytest.mark.parametrize("repeat_mode", [False, True])
 def test_reconnect_returns_from_difficulty_to_recheck_personal_lobby(repeat_mode):
     lobby, mode, prep = frame("left"), frame("mode"), frame("prep")
@@ -283,6 +360,62 @@ def test_failure_yields_until_a_new_window_and_retains_other_work(
     assert run.call_count == 2
 
 
+@pytest.mark.parametrize("change", ["ordinary_release", "after_window"])
+def test_repeat_dispatch_tracks_only_tasks_that_limit_the_window(
+    income_db, monkeypatch, change
+):
+    now = datetime(2026, 11, 22, 22)
+    cutoff = (now + timedelta(days=1)).replace(hour=7)
+    conf = Conf(
+        maa_long_task_type="garrison",
+        maa_rg_enable=1,
+        maa_long_task_weekly_windows=[
+            {"start": "21:50", "end": "7:00", "weekdays": list(range(7))}
+        ],
+    )
+    monkeypatch.setattr(runner.config, "conf", conf)
+    for module in (runner, manual_tasks):
+        monkeypatch.setattr(module, "datetime", Mock(now=lambda: now))
+    order = SchedulerTask(
+        now + timedelta(hours=1)
+        if change == "ordinary_release"
+        else cutoff + timedelta(hours=1),
+        task_type=TaskTypes.RUN_ORDER,
+    )
+    release = SchedulerTask(
+        now + timedelta(minutes=15), task_type=TaskTypes.RELEASE_DORM
+    )
+    tasks = [release, order] if change == "ordinary_release" else [order]
+    queue_reads = Mock()
+    scheduler = SimpleNamespace(
+        device=Mock(),
+        recog=Mock(),
+        tasks=tasks,
+        task=None,
+        op_data=None,
+        find_next_task=Mock(return_value=release),
+        _queue_missing_run_order_reads=queue_reads,
+    )
+    run = Mock(side_effect=model.GarrisonError("未识别棋子"))
+    monkeypatch.setattr(runner.GarrisonSolver, "run", run)
+    effective_end = manual_tasks.long_task_deadline(scheduler, cutoff)
+
+    assert runner.run_garrison(scheduler)
+    assert not runner.run_garrison(scheduler)
+    (release if change == "ordinary_release" else order).time += timedelta(minutes=5)
+
+    assert manual_tasks.long_task_deadline(scheduler, cutoff) == effective_end
+    assert not runner.run_garrison(scheduler)
+    if change == "ordinary_release":
+        assert not manual_tasks.run_long_task_if_dorm_pending(scheduler)
+        queue_reads.assert_not_called()
+    assert run.call_count == 1
+
+    order.time = now + timedelta(hours=2)
+    assert runner.run_garrison(scheduler)
+    assert run.call_count == 2
+
+
 @pytest.mark.parametrize("stop_worker", [True, False])
 def test_stop_and_legacy_failed_match_resume_without_reset(
     income_db, monkeypatch, stop_worker
@@ -331,7 +464,8 @@ def test_stop_and_legacy_failed_match_resume_without_reset(
         assert runner.run_garrison(scheduler)
         resumed.assert_called_once()
         saved = record.load_garrison_progress()
-        for field in ("match", "wins", "matches_played", "original_theme"):
+        assert "original_theme" not in saved
+        for field in ("match", "wins", "matches_played"):
             assert saved[field] == progress[field]
         assert not saved.get("failed") and not saved.get("theme_restore_blocked")
         assert not saved["error"]
@@ -464,20 +598,28 @@ def test_settlement_yields_before_starting_another_match(monkeypatch):
     s.device.tap.assert_called_once_with((125, 225))
 
 
-def test_pinned_resources_reject_mismatch_before_execution(tmp_path, monkeypatch):
-    from io import BytesIO
-
+def test_packaged_garrison_files_initialize_gameplay():
     from arknights_mower.solvers.garrison import upstream
 
-    monkeypatch.setattr(upstream, "get_path", lambda *a, **kw: tmp_path)
-    path = tmp_path / "garrison_farm.py"
-    path.write_bytes(b"invalid local source")
-    monkeypatch.setattr(
-        upstream, "urlopen", lambda *a, **kw: BytesIO(b"invalid download")
-    )
-    with pytest.raises(model.GarrisonError, match="校验失败"):
-        upstream.read_resource(path.name, lambda: 3)
-    assert path.read_bytes() == b"invalid local source"
+    session = upstream.FarmSession(Mock(target_wins=3))
+    assert session.game.TARGET == 3
+    assert session.game.LAYOUT["safe"]
+    assert callable(session.game.set_profile)
+
+
+@pytest.mark.parametrize("missing", ["garrison_farm.py", "tiles.json"])
+def test_missing_bundled_file_reports_incomplete_installation(
+    tmp_path, monkeypatch, missing
+):
+    from arknights_mower.solvers.garrison import upstream
+
+    for name in ("garrison_farm.py", "tiles.json"):
+        if name != missing:
+            (tmp_path / name).write_bytes((upstream.BUNDLED_DIR / name).read_bytes())
+    monkeypatch.setattr(upstream, "BUNDLED_DIR", tmp_path)
+    with pytest.raises(model.GarrisonError, match=missing):
+        upstream.FarmSession(Mock(target_wins=3))
+    assert not (tmp_path / missing).exists()
 
 
 def test_interruption_releases_held_touch_before_closing_game(monkeypatch):
@@ -582,6 +724,108 @@ def test_marked_cards_do_not_cost_panel_reads(
     game.swipe.assert_not_called()
 
 
+@pytest.mark.parametrize("shift", [0, 419, -419])
+def test_strategy_grid_alignment_matches_overlapping_frames(shift):
+    from arknights_mower.solvers.garrison.upstream import strategy_grid_shift
+
+    texture = np.random.default_rng(42).integers(0, 256, (1900, 800, 3), dtype=np.uint8)
+
+    def viewport(offset):
+        image = np.zeros((1080, 1920, 3), np.uint8)
+        image[250:1050, 600:1400] = texture[offset : offset + 800]
+        return image
+
+    assert strategy_grid_shift(viewport(500), viewport(500 + shift)) == shift
+    assert strategy_grid_shift(viewport(0), viewport(1000)) is None
+
+
+@pytest.mark.parametrize("overlap_read", ["verified", "skip", None])
+def test_overlapping_pages_keep_unread_cards_eligible(monkeypatch, overlap_read):
+    worker = solver.GarrisonSolver(Mock(), Mock(), {"wins": {}}, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, frame("prep"))
+    worker.capture.return_value = Frame(
+        None, [Text("确认选择", 1650, 920, 50, 40)], "strategy", True
+    )
+    worker.click = Mock()
+    worker.wait = Mock(return_value=frame("prep"))
+    game = Mock(GRID_X=[680, 890], GRID_Y=[370, 580], GRID_TOP=250, GRID_BOTTOM=1050)
+    page = 0
+
+    def scroll():
+        nonlocal page
+        page = 1
+
+    game.scroll_grid.side_effect = scroll
+    game.shot.side_effect = lambda: page
+    game.grid_shift.side_effect = lambda before, after: (after - before) * 210
+    game.detect_rows.return_value = [390, 600]
+    game.has_color_badge.side_effect = lambda image, x, y: (
+        image == 0 and (x != 680 or y != 580)
+    )
+    game.has_badge.return_value = False
+    worker.read_strategy_action = Mock(side_effect=[overlap_read, "play"])
+    assert worker.choose_strategy(game).screen == "prep"
+    assert [c.args[:2] for c in game.tap.call_args_list] == [
+        (680, 580),
+        (890 if overlap_read == "verified" else 680, 390),
+    ]
+
+
+def test_reverse_scan_skips_read_panels_but_opens_badge_only_card(monkeypatch):
+    worker = solver.GarrisonSolver(Mock(), Mock(), {"wins": {}}, Mock())
+    current = Frame(None, [Text("确认选择", 1650, 920, 50, 40)], "strategy", True)
+    replay_unchanged_lobby(monkeypatch, worker, current)
+    worker.click = Mock()
+    worker.wait = Mock(return_value=frame("prep"))
+    game = Mock(GRID_X=[680, 890], GRID_Y=[370], GRID_TOP=250, GRID_BOTTOM=1050)
+    pages = iter([(1, [600], 210), None, (0, [390], -210)])
+    worker.scroll_strategy_page = Mock(side_effect=pages)
+    game.shot.return_value = 0
+    game.has_color_badge.side_effect = lambda page, x, y: page == 0 and x == 890
+    game.has_badge.return_value = False
+    worker.read_strategy_action = Mock(
+        side_effect=["verified", "verified", "verified", "play"]
+    )
+    assert worker.choose_strategy(game).screen == "prep"
+    assert [c.args[:2] for c in game.tap.call_args_list] == [
+        (680, 370),
+        (680, 600),
+        (890, 600),
+        (890, 390),
+    ]
+
+
+@pytest.mark.parametrize("target", [3, 6])
+def test_return_scan_records_target_when_strategy_name_appears(monkeypatch, target):
+    strategies = model.catalogue()["strategies"]
+    missing = strategies[-1]
+    progress = {"wins": {s["id"]: target for s in strategies[:-1]}}
+    worker = solver.GarrisonSolver(Mock(), Mock(), progress, Mock(), target_wins=target)
+    current = Frame(None, [Text("确认选择", 1650, 920, 50, 40)], "strategy", True)
+    replay_unchanged_lobby(monkeypatch, worker, current)
+    worker.click = Mock()
+    worker.scroll_strategy_page = Mock(return_value=None)
+    game = Mock(GRID_X=[680, 890], GRID_Y=[370], GRID_TOP=250, GRID_BOTTOM=1050)
+    game.has_color_badge.side_effect = lambda page, x, y: x == 890
+    game.has_badge.return_value = False
+
+    def panel(*args):
+        items = [(1550, 220, f"已通过模拟{target}次"), (1550, 480, "初始生命值")]
+        if game.tap.call_args.args[0] == 890:
+            return items + [(1610, 560, strategies[0]["name"])]
+        if game.tap.call_count > 1:
+            assert missing["id"] not in progress["wins"]
+            return items + [(1610, 560, missing["name"])]
+        return items
+
+    game.ocr.side_effect = panel
+    assert worker.choose_strategy(game) is None
+    assert [c.args[:2] for c in game.tap.call_args_list] == [(680, 370), (680, 370)]
+    assert model.goal_reached(progress, target, None)
+    worker.save.assert_called_once_with(progress)
+    worker.click.assert_called_once_with((1500, 580))
+
+
 @pytest.mark.parametrize("first_card_wins", [0, 3])
 def test_badge_fallback_reads_panels_after_row_centers_shift(
     monkeypatch, first_card_wins
@@ -660,8 +904,27 @@ def test_strategy_uses_first_readable_count_and_preserves_wins(
         game, {"阿米娅": "band_amiya", "其他策略": "other"}
     )
     assert game.shot.call_count == len(readings) + 1
-    assert action == ("skip" if expected >= 3 else "play")
+    assert action == ("verified" if expected >= 3 else "play")
     assert p["wins"]["band_amiya"] == expected
+
+
+def test_ioleta_panel_records_zero_wins_with_observed_ocr_spelling(monkeypatch):
+    progress = {"wins": {}}
+    worker = solver.GarrisonSolver(Mock(), Mock(), progress, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, frame("prep"))
+    game = Mock()
+    game.ocr.return_value = [
+        (1687.5, 497.5, "初始生命值 29"),
+        (1524.0, 535.0, "TERM ID"),
+        (1605.75, 576.0, "伊奧莱塔·罗素"),
+        (1523.5, 627.0, "NIERO"),
+    ]
+    strategies = {
+        model.normal_name(s["name"]): s["id"] for s in model.catalogue()["strategies"]
+    }
+    assert worker.read_strategy_action(game, strategies) == "play"
+    assert progress["wins"] == {"band_ioleta": 0}
+    worker.save.assert_called_once_with(progress)
 
 
 @pytest.mark.parametrize("deadline", [1, 30])
@@ -765,6 +1028,97 @@ def test_dispatch_reserves_a_full_new_match(
     assert worker.called is admitted
 
 
+@pytest.mark.parametrize(
+    ("source", "end_reason"),
+    [
+        ("周计划", "执行时段结束"),
+        ("旧每日时段", "下一项基建任务到期"),
+        ("周计划", "用户停止 MAA"),
+        ("周计划", "Mower 停止"),
+        ("周计划", "剩余时间不足以开新局"),
+        ("周计划", None),
+    ],
+)
+def test_dispatch_records_window_and_handoff_reason_at_debug(
+    income_db, monkeypatch, caplog, source, end_reason
+):
+    now = datetime(2026, 11, 22, 6, 30)
+    window_end = now.replace(hour=7, minute=0)
+    task_end = now + timedelta(minutes=20)
+    legacy = source == "旧每日时段"
+    settles_match = end_reason in {None, "剩余时间不足以开新局"}
+    conf = Conf(
+        maa_rg_enable=1,
+        maa_long_task_type="garrison",
+        garrison={"mode": "matches", "match_limit": 1 if end_reason is None else 2},
+        maa_long_task_weekly_windows=None
+        if legacy
+        else [{"start": "21:50", "end": "7:00", "weekdays": list(range(7))}],
+    )
+    stop_maa, stop_mower = Event(), Event()
+    monkeypatch.setattr(runner.config, "conf", conf)
+    monkeypatch.setattr(runner.config, "stop_maa", stop_maa)
+    monkeypatch.setattr(runner.config, "stop_mower", stop_mower)
+    for module in (runner, solver):
+        monkeypatch.setattr(module, "datetime", Mock(now=lambda: now))
+    monkeypatch.setattr(solver.rapidocr, "initialize_ocr", Mock())
+    monkeypatch.setattr(solver, "Vision", Mock())
+    monkeypatch.setattr(solver, "FarmSession", Mock())
+    monkeypatch.setattr(solver, "save_screenshot_frame", Mock())
+    next_task = SchedulerTask(task_end if legacy else window_end + timedelta(hours=1))
+    scheduler = SimpleNamespace(
+        device=Mock(), recog=Mock(), tasks=[next_task], task=None, op_data=None
+    )
+
+    def enter(worker):
+        nonlocal now
+        if settles_match:
+            now = window_end - timedelta(minutes=10)
+            worker.capture = Mock(return_value=frame("lobby"))
+            worker._quick_confirmed = True
+            return Frame(None, [Text("返回主页", 100, 200, 50, 50)], "result", False)
+        if end_reason == "用户停止 MAA":
+            stop_maa.set()
+        elif end_reason == "Mower 停止":
+            stop_mower.set()
+        else:
+            now = task_end if legacy else window_end
+        worker.remaining()
+        pytest.fail("expected Garrison to hand over the device")
+
+    monkeypatch.setattr(solver.GarrisonSolver, "enter", enter)
+    with caplog.at_level(logging.DEBUG):
+        if end_reason == "Mower 停止":
+            with pytest.raises(solver.MowerExit):
+                runner.run_garrison(scheduler)
+        else:
+            assert runner.run_garrison(scheduler)
+
+    dispatch = [
+        record for record in caplog.records if "卫戍协议派发诊断" in record.getMessage()
+    ]
+    handoff = [
+        record
+        for record in caplog.records
+        if "卫戍协议交还设备原因" in record.getMessage()
+    ]
+    assert len(dispatch) == 1
+    assert dispatch[0].levelno == logging.DEBUG
+    assert source in dispatch[0].getMessage()
+    assert str(task_end if legacy else window_end) in dispatch[0].getMessage()
+    if end_reason is None:
+        assert handoff == []
+    else:
+        assert len(handoff) == 1
+        assert handoff[0].levelno == logging.DEBUG
+        assert end_reason in handoff[0].getMessage()
+    if settles_match:
+        progress = record.load_garrison_progress()
+        assert progress["matches_played"] == progress["attempts"] == 1
+        assert progress["match"] is None
+    scheduler.device.exit_after_task_stop.assert_called_once_with()
+
+
 @pytest.mark.parametrize("progress", [{}, {"match": {"phase": "starting"}}])
 def test_match_budget_rechecked_after_navigation_before_saving_new_match(progress):
     before = copy.deepcopy(progress)
@@ -847,14 +1201,14 @@ def test_match_limit_counts_each_settlement_once_after_restart(
     screenshot.assert_called_once_with(result.image, "garrison_result")
     assert (
         runner.eligible_progress(
-            conf, 3600, SimpleNamespace(tasks=[], op_data=None), None
+            conf, 3600, SimpleNamespace(tasks=[], op_data=None), None, datetime.max
         )
         is None
     )
     conf.garrison.match_limit = 3
     assert (
         runner.eligible_progress(
-            conf, 3600, SimpleNamespace(tasks=[], op_data=None), None
+            conf, 3600, SimpleNamespace(tasks=[], op_data=None), None, datetime.max
         )["matches_played"]
         == 2
     )
@@ -1047,6 +1401,142 @@ def test_timeout_replay_requires_exact_message_and_button_and_limits_repeat(
     s.click.assert_not_called()
 
 
+def terminated_team_lobby():
+    texts = [
+        Text("协议数据库", 175, 297, 163, 40),
+        Text("模拟", 1500, 824, 54, 40),
+        Text("联合模拟", 1692, 826, 120, 38),
+        Text("已终止", 1741, 934, 91, 40),
+        Text("断线重连", 1693, 982, 168, 51),
+    ]
+    image = np.zeros((1080, 1920, 3), np.uint8)
+    image[826:864, 1692:1812] = 205
+    image[826:864:5, 1692:1812] = 24
+    return Frame(image, texts, *classify(texts))
+
+
+@pytest.mark.parametrize("through_result", [False, True])
+def test_terminated_team_reconnect_returns_to_lobby_without_personal_settlement(
+    monkeypatch, through_result
+):
+    team = terminated_team_lobby()
+    assert team.screen == "lobby"
+    progress = {"match": {"round": 5}, "matches_played": 2}
+    worker = solver.GarrisonSolver(Mock(), Mock(), copy.deepcopy(progress), Mock())
+    replay_unchanged_lobby(monkeypatch, worker, team)
+    lobby = frame("lobby")
+    result = Frame(None, [Text("返回主页", 1650, 930, 140, 45)], "result", False)
+    worker.read_frame = Mock(
+        side_effect=[team, frame("prep"), *([result] if through_result else []), lobby]
+    )
+    worker.click = Mock()
+    assert worker.start_or_resume(team) is lobby
+    expected = [team.find("断线重连").center]
+    if through_result:
+        expected.append(result.find("返回主页").center)
+    assert [call.args[0] for call in worker.click.call_args_list] == expected
+    assert worker.progress == progress
+    assert worker.save.call_count == 2
+
+
+@pytest.mark.parametrize("interrupt_at", ["reconnect", "return_home"])
+def test_interrupted_team_exit_resumes_without_counting_personal_match(
+    interrupt_at, income_db, monkeypatch
+):
+    conf = Conf(garrison={"mode": "matches", "match_limit": 3})
+    original = model.prepare_progress(conf, {})
+    original.update(match={"round": 5}, matches_played=2, attempts=2)
+    record.save_garrison_progress(original)
+    team, lobby = terminated_team_lobby(), frame("lobby")
+    texts = [Text("模拟结束", 800, 200, 200, 50), Text("返回主页", 1650, 930, 140, 45)]
+    result = Frame(None, texts, *classify(texts))
+    first = solver.GarrisonSolver(
+        Mock(), Mock(), record.load_garrison_progress(), record.save_garrison_progress
+    )
+    first.read_frame = Mock(return_value=result)
+
+    at_reconnect = {}
+
+    def interrupt(point):
+        if point == team.find("断线重连").center:
+            at_reconnect.update(record.load_garrison_progress())
+            if interrupt_at == "return_home":
+                return
+        raise solver.GarrisonYield
+
+    first.click = interrupt
+    with pytest.raises(solver.GarrisonYield):
+        first.start_or_resume(team)
+
+    restarted = solver.GarrisonSolver(
+        Mock(),
+        Mock(),
+        model.prepare_progress(conf, record.load_garrison_progress()),
+        record.save_garrison_progress,
+        match_limit=3,
+        vision=Mock(),
+    )
+    restarted.vision.frame.side_effect = [result, lobby]
+    restarted.sleep = Mock()
+    panel = Mock(side_effect=solver.GarrisonYield)
+    monkeypatch.setattr(solver.theme, "open_equipped", panel)
+    screenshot = Mock()
+    monkeypatch.setattr(solver, "save_screenshot_frame", screenshot)
+    try:
+        restarted.play(Mock(), restarted.enter())
+    except solver.GarrisonYield:
+        pass
+    assert record.load_garrison_progress() == original
+    assert at_reconnect == {**original, "team_exit_pending": True}
+    restarted.device.tap.assert_called_once_with(result.find("返回主页").center)
+    panel.assert_called_once_with(restarted, lobby)
+    screenshot.assert_not_called()
+
+
+def test_enter_leaves_terminated_team_before_checking_theme(monkeypatch):
+    from arknights_mower.solvers.garrison import theme
+
+    team, lobby = terminated_team_lobby(), frame("lobby")
+    worker = solver.GarrisonSolver(Mock(), Mock(), {}, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, team)
+    worker.capture.side_effect = [team, lobby]
+    worker.read_frame = Mock(return_value=lobby)
+    panel = Mock(return_value=theme_panel(theme.DEFAULT_THEME))
+    monkeypatch.setattr(theme, "open_equipped", panel)
+    worker.click = Mock()
+    assert worker.enter() is lobby
+    panel.assert_called_once_with(worker, lobby)
+    assert [call.args[0] for call in worker.click.call_args_list] == [
+        team.find("断线重连").center,
+        (65, 58),
+    ]
+    assert worker.save.call_count == 2
+
+
+@pytest.mark.parametrize(
+    "alteration", ["active", "elsewhere", "unselected", "unchanged"]
+)
+def test_team_reconnect_requires_confirmed_termination_and_clicks_once(
+    monkeypatch, alteration
+):
+    team = terminated_team_lobby()
+    if alteration == "active":
+        team.texts[3] = replace(team.texts[3], text="当前回合1")
+    elif alteration == "elsewhere":
+        team.texts[3] = replace(team.texts[3], x=200)
+    elif alteration == "unselected":
+        team.image[:] = 30
+    worker = solver.GarrisonSolver(Mock(), Mock(), {}, Mock())
+    replay_unchanged_lobby(monkeypatch, worker, team)
+    worker.read_frame = Mock(return_value=team)
+    worker.click = Mock()
+    with pytest.raises(model.GarrisonError):
+        worker.start_or_resume(team)
+    assert worker.click.call_count == int(alteration == "unchanged")
+    assert worker.save.call_count == int(alteration == "unchanged")
+    assert bool(worker.progress.get("team_exit_pending")) == (alteration == "unchanged")
+
+
 @pytest.mark.parametrize("saved", [False, True])
 def test_switches_team_lobby_before_choosing_quick_or_resuming(saved):
     # 取自联合模拟大厅截图的按钮文字及中心位置。
@@ -1177,7 +1667,7 @@ def test_waits_for_personal_highlight_before_clicking_reconnect():
 @pytest.mark.parametrize(
     "original", ["卫戍协议终端", "乌萨斯齐心团", "“全能的”可露希尔"]
 )
-def test_theme_switch_and_restore_require_observed_equipped_label(original):
+def test_theme_switch_requires_observed_equipped_label(original):
     from arknights_mower.solvers.garrison import theme
 
     lobby = frame("left")
@@ -1193,8 +1683,6 @@ def test_theme_switch_and_restore_require_observed_equipped_label(original):
     if changed:
         frames += [theme_panel(default, False), theme_panel(default)]
     frames.append(lobby)
-    if changed:
-        frames += [theme_panel(default), theme_panel(original, False), before]
     events = []
     s = solver.GarrisonSolver(
         Mock(), Mock(), {}, lambda p: events.append(("saved", dict(p)))
@@ -1209,16 +1697,11 @@ def test_theme_switch_and_restore_require_observed_equipped_label(original):
 
     s.wait = wait
     assert s.prepare_theme(lobby) is lobby
-    s.capture = lambda: lobby
-    s.restore_theme()
     assert not frames
     assert s.progress == {}
     if changed:
-        assert events.index(("saved", {"original_theme": original})) < events.index(
-            ("tap", (1760, 257))
-        )
-        assert events.count(("tap", (1590, 999))) == 2
-        assert events[-1] == ("saved", {})
+        assert events.count(("tap", (1590, 999))) == 1
+        assert events[-1] == ("tap", (65, 58))
     else:
         assert events == [("tap", (523, 960)), ("tap", (65, 58))]
 
@@ -1263,103 +1746,34 @@ def test_theme_rechecks_equipped_title_and_missing_card(monkeypatch):
     ]
 
 
-def test_deferred_theme_restoration_after_final_settlement_does_not_play(
-    income_db, monkeypatch
-):
-    conf = Conf(
-        maa_rg_enable=1,
-        maa_long_task_type="garrison",
-        garrison={"mode": "matches", "match_limit": 1},
-    )
+def test_completed_goal_skips_device_with_legacy_theme_record(income_db):
+    conf = Conf(garrison={"mode": "matches", "match_limit": 1})
     progress = model.prepare_progress(conf, {})
     progress.update(matches_played=1, original_theme="乌萨斯齐心团")
     record.save_garrison_progress(progress)
-    assert not model.status(conf, progress)["completed"]
+    assert model.status(conf, progress)["completed"]
     assert (
         runner.eligible_progress(
-            conf, 540, SimpleNamespace(tasks=[], op_data=None), None
-        )
-        == progress
-    )
-    s = solver.GarrisonSolver(
-        Mock(),
-        Mock(),
-        progress,
-        record.save_garrison_progress,
-        match_limit=1,
-        vision=Mock(),
-    )
-    monkeypatch.setattr(
-        solver, "FarmSession", Mock(side_effect=AssertionError("恢复主题时不得开局"))
-    )
-    s.capture = Mock(side_effect=solver.GarrisonYield)
-    s.run()
-    assert record.load_garrison_progress() == progress
-    s.capture = Mock(return_value=theme_panel("乌萨斯齐心团"))
-    s.run()
-    assert "original_theme" not in record.load_garrison_progress()
-    assert model.status(conf, record.load_garrison_progress())["completed"]
-    assert (
-        runner.eligible_progress(
-            conf, 1000, SimpleNamespace(tasks=[], op_data=None), None
+            conf, 1000, SimpleNamespace(tasks=[], op_data=None), None, datetime.max
         )
         is None
     )
+    worker = solver.GarrisonSolver(Mock(), Mock(), progress, Mock(), match_limit=1)
+    worker.run()
+    assert not worker.device.mock_calls
+    assert not worker.recog.mock_calls
 
 
-def test_unreadable_original_theme_preserves_record_for_next_window(
-    income_db, monkeypatch
-):
-    conf = Conf()
-    progress = model.prepare_progress(conf, {})
-    progress["original_theme"] = "“全能的”可露希尔"
-    s = solver.GarrisonSolver(Mock(), Mock(), progress, record.save_garrison_progress)
-    record.save_garrison_progress(progress)
-    bad = theme_panel("卫戍协议终端")
-    bad.texts = [t for t in bad.texts if "可露希尔" not in t.text]
-    replay_unchanged_lobby(monkeypatch, s, bad)
-    with pytest.raises(model.GarrisonError, match="恢复卫戍协议主题"):
-        s.restore_theme()
-    s.device.tap.assert_not_called()
-    assert record.load_garrison_progress()["original_theme"] == "“全能的”可露希尔"
-    assert (
-        runner.eligible_progress(
-            conf, 1000, SimpleNamespace(tasks=[], op_data=None), None
-        )["original_theme"]
-        == "“全能的”可露希尔"
+@pytest.mark.parametrize(
+    "old, expected", [("maa_medals", "medals"), ("maa_score", "matches")]
+)
+def test_preview_settings_retain_target_and_match_limit_without_maa(old, expected):
+    settings = Conf(garrison={"mode": old, "target_wins": 6, "match_limit": 4}).garrison
+    assert (settings.mode, settings.target_wins, settings.match_limit) == (
+        expected,
+        6,
+        4,
     )
-
-
-@pytest.mark.parametrize("limit", [0, 4, None])
-def test_unfinished_goal_keeps_theme_across_two_windows(monkeypatch, limit):
-    events = []
-    progress = {"original_theme": "乌萨斯齐心团", "matches_played": 1}
-    farm = Mock()
-    monkeypatch.setattr(solver, "FarmSession", lambda owner: farm)
-    farm.release.side_effect = lambda: events.append("release")
-    for outcome in (solver.GarrisonYield(), None):
-        s = solver.GarrisonSolver(
-            Mock(), Mock(), progress, Mock(), match_limit=limit, vision=Mock()
-        )
-        s.enter = Mock(return_value=frame("prep"))
-        s.play = Mock(side_effect=outcome)
-        s.restore_theme = Mock()
-        s.device.exit_after_task_stop.side_effect = lambda: events.append("exit")
-        s.run()
-        s.play.assert_called_once()
-        s.restore_theme.assert_not_called()
-        assert progress["original_theme"] == "乌萨斯齐心团"
-    assert events == ["release", "exit", "release", "exit"]
-
-
-def test_worker_stop_during_theme_restoration_keeps_pending_without_blocking_recovery():
-    progress = {"original_theme": "乌萨斯齐心团"}
-    s = solver.GarrisonSolver(Mock(), Mock(), progress, Mock())
-    s.capture = Mock(side_effect=solver.MowerExit)
-    with pytest.raises(solver.MowerExit):
-        s.restore_theme()
-    assert progress == {"original_theme": "乌萨斯齐心团"}
-    s.device.tap.assert_not_called()
 
 
 def test_deployment_cost_marks_battle_without_round_text_and_preserves_dialog():

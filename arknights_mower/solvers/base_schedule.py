@@ -40,16 +40,13 @@ from arknights_mower.solvers.depotREC import depotREC as DepotSolver
 from arknights_mower.solvers.emergency import RESUME_META, EmergencyRecoveryMixin
 from arknights_mower.solvers.local_operation import (
     FOLLOWUP_TASK_META,
-    build_sanity_projection,
-    compute_next_threshold_time,
     get_required_runs_total,
     get_stage_drain_runs_total,
 )
+from arknights_mower.solvers.local_operation_execution import run_local_operation
 from arknights_mower.solvers.mail import MailSolver
-from arknights_mower.solvers.mission import MissionSolver
 from arknights_mower.solvers.navigation import NavigationSolver
 from arknights_mower.solvers.operation import OperationSolver
-from arknights_mower.solvers.player_info import PlayerInfoClient
 from arknights_mower.solvers.reclamation_algorithm import ReclamationAlgorithm
 from arknights_mower.solvers.record import (
     apply_workshop_inventory,
@@ -79,13 +76,18 @@ from arknights_mower.solvers.report import ReportSolver
 from arknights_mower.solvers.secret_front import SecretFront
 from arknights_mower.solvers.shop import CreditShop, CreditShopIncomplete
 from arknights_mower.solvers.skland import SKLand
-from arknights_mower.utils import config, detector, rapidocr, round_stop, segment
+from arknights_mower.utils import (
+    config,
+    detector,
+    maa_control,
+    rapidocr,
+    round_stop,
+    segment,
+)
 from arknights_mower.utils import typealias as tp
 from arknights_mower.utils.activity_observations import (
-    activity_observation,
     begin_maa_observations,
     clear_maa_observations,
-    finish_running_observations,
     observe_activity,
     observe_maa_callback,
     observed_activity,
@@ -196,6 +198,7 @@ from arknights_mower.utils.run_order_network import (
     run_order_network_scope,
     with_run_order_network,
 )
+from arknights_mower.utils.scene_recovery import recover_base_scene
 from arknights_mower.utils.scheduler_task import (
     MAINTENANCE_TASK_TYPES,
     MANUAL_TASK_TYPES,
@@ -500,6 +503,24 @@ class RunOrderMissed(Exception):
         self.room = room
 
 
+CLUE_RECEIPT_SCENES = frozenset(
+    (
+        Scene.INFRA_CONFIDENTIAL,
+        Scene.CLUE_DAILY,
+        Scene.CLUE_RECEIVE,
+        Scene.CLUE_PLACE,
+        Scene.CLUE_GIVE_AWAY,
+        Scene.CLUE_SUMMARY,
+        Scene.CLUE_MESSAGE_BOARD,
+        Scene.CLUE_ACCESS_RECORD,
+    )
+)
+
+
+class FriendClueReceiptIncomplete(Exception):
+    """接收好友线索时出错，原任务等待新的领取页或会客室观测。"""
+
+
 class RunOrderConfirmationUnresolved(RecognizeError):
     """换人提交仍未核实，保留原任务的原班恢复责任。"""
 
@@ -786,6 +807,8 @@ class BaseSchedulerSolver(
             return copy.deepcopy(pending["observation"])
         if getattr(task, "clue_access_record_pending", False):
             return {"access_record_visible": self._clue_access_record_visible()}
+        if getattr(task, "clue_receipt_pending", False):
+            return self._clue_receipt_observation()
         if task.type in MANUAL_TASK_TYPES:
             from arknights_mower.solvers.manual_tasks import manual_task_snapshot
 
@@ -1057,19 +1080,6 @@ class BaseSchedulerSolver(
         task.credit_shop_continuation = continuation
         self._retain_failed_task(
             task, str(error), (), dependency=True, log_group="credit-shop"
-        )
-
-    def _clear_credit_shop_pending(self, task=None):
-        task = task if task is not None else getattr(self, "task", None)
-        if task is not None:
-            task.__dict__.pop("credit_shop_pending", None)
-            task.__dict__.pop("credit_shop_continuation", None)
-
-    def _has_pending_clue_shop(self):
-        return any(
-            task.type in (TaskTypes.CLUE, TaskTypes.CLUE_PARTY)
-            and getattr(task, "credit_shop_continuation", None) is not None
-            for task in self.tasks
         )
 
     def _observe_failed_arrangement_confirmation(self):
@@ -1428,6 +1438,9 @@ class BaseSchedulerSolver(
                 if self._clue_access_record_cleared():
                     del task.execution_failure
                     del task.clue_access_record_pending
+                continue
+            if failure and getattr(task, "clue_receipt_pending", False):
+                self._resume_clue_receipt(task, self._clue_receipt_observation())
                 continue
             predecessors = getattr(task, "product_shift_predecessors", ())
             if failure and predecessors:
@@ -1811,6 +1824,17 @@ class BaseSchedulerSolver(
         elif scene in self.waiting_scene:
             self.waiting_solver()
         else:
+            if scene in CLUE_RECEIPT_SCENES:
+                pending = [
+                    task
+                    for task in self.tasks
+                    if getattr(task, "clue_receipt_pending", False)
+                    and getattr(task, "execution_failure", None)
+                ]
+                if pending:
+                    observation = self._clue_receipt_observation()
+                    for task in pending:
+                        self._resume_clue_receipt(task, observation)
             self.scene_graph_navigation(Scene.INFRA_MAIN)
             self.last_room = ""
             logger.debug("重设上次房间为空")
@@ -2735,22 +2759,10 @@ class BaseSchedulerSolver(
             task.preferred_replacement_restore = True
             self.tasks.append(task)
 
-    def handle_error(self, force=False):
+    def handle_error(self, force=False, *, idle_deadline: datetime | None = None):
         if config.stop_mower.is_set():
             raise MowerExit
-        if self.scene() == Scene.UNKNOWN:
-            for retry in range(5):
-                logger.warning(f"当前场景无法识别，尝试返回纠正，第{retry + 1}次")
-                self.back()
-                if self.scene() != Scene.UNKNOWN:
-                    break
-            else:
-                logger.warning(
-                    "连续返回 5 次后仍无法识别场景，退出游戏重进",
-                    extra={"archive_screenshots": True},
-                )
-                self.device.exit()
-                self.check_current_focus()
+        recover_base_scene(self)
         if self.error or force:
             now = datetime.now()
             mastery_predecessors = retain_mastery_backup_tasks(
@@ -2837,9 +2849,14 @@ class BaseSchedulerSolver(
                 # run() 走正常 planned 分支重读心情/换班/跑单，而不是睡到远期任务开始
                 logger.debug("清队后补立即空任务，下一轮走正常流程重读心情/换班/跑单")
                 self.tasks.append(SchedulerTask())
-        elif self.find_next_task(datetime.now() + timedelta(hours=2.5)) is None:
-            logger.debug("2.5小时内没有其他任务，生成一个空任务")
-            self.tasks.append(SchedulerTask(time=datetime.now() + timedelta(hours=2.5)))
+        else:
+            now = datetime.now()
+            wake_at = now + timedelta(hours=2.5)
+            if idle_deadline is not None and now < idle_deadline:
+                wake_at = min(wake_at, idle_deadline)
+            if self.find_next_task(wake_at) is None:
+                logger.debug("%s 前没有其他可派发任务，生成空任务", wake_at)
+                self.tasks.append(SchedulerTask(time=wake_at))
         return True
 
     def plan_fia(self):
@@ -4392,6 +4409,9 @@ class BaseSchedulerSolver(
             except CreditShopIncomplete as e:
                 self._retain_credit_shop_failure(self.task, e)
                 self.skip()
+            except FriendClueReceiptIncomplete as e:
+                self._retain_clue_receipt_failure(self.task, e)
+                self.skip()
             except (MowerExit, DeviceRecoveryError, SharedADBError) as error:
                 self._fail_rescue_staffing_log(self.task, str(error))
                 raise
@@ -4458,6 +4478,15 @@ class BaseSchedulerSolver(
             if self._emergency_active():
                 self._emergency_tick()
                 self.planned = True
+                # 队列无可派发任务时沿用轮末空闲唤醒，按可执行的复查时间提前。
+                if self.find_next_task() is None:
+                    next_read = None
+                    if (
+                        self._emergency_active()
+                        and self._emergency_continuation_checkpoint() is None
+                    ):
+                        next_read = self.emergency_state.get("next_read")
+                    return self.handle_error(idle_deadline=next_read)
                 return True
             try:
                 # 如果有任何type 则会最后修正
@@ -4529,7 +4558,13 @@ class BaseSchedulerSolver(
                 )
                 and self.no_pending_task(3)
                 and self._clue_flow_resume_time() is None
-                and not self._has_pending_clue_shop()
+                and not (
+                    self.enable_party
+                    and any(
+                        getattr(task, "clue_receipt_pending", False)
+                        for task in self.tasks
+                    )
+                )
             ):
                 clue_started_at = datetime.now()
                 try:
@@ -4540,6 +4575,11 @@ class BaseSchedulerSolver(
                     task = SchedulerTask(time=clue_started_at, task_type=TaskTypes.CLUE)
                     self.tasks.append(task)
                     self._retain_credit_shop_failure(task, e)
+                    self.last_clue = datetime.now()
+                except FriendClueReceiptIncomplete as e:
+                    task = SchedulerTask(time=clue_started_at, task_type=TaskTypes.CLUE)
+                    self.tasks.append(task)
+                    self._retain_clue_receipt_failure(task, e)
                 else:
                     if clue_result is not False:
                         self.last_clue = datetime.now()
@@ -12540,7 +12580,7 @@ class BaseSchedulerSolver(
                     return None
                 # 读取失败不能回退为当前时间，否则会误创建立即执行的跑单任务。
                 raise RecognizeError("无法读取贸易站订单倒计时，未确认订单暂停")
-            execute_time = datetime.now() + timedelta(seconds=remaining)
+            execute_time = self._order_completion_time(remaining)
             if not self.op_data.is_order_collection_room(room):
                 execute_time -= timedelta(minutes=config.conf.run_order_delay)
             logger.info("下一次进行插拔的时间为：" + execute_time.strftime("%H:%M:%S"))
@@ -12716,32 +12756,111 @@ class BaseSchedulerSolver(
             self.todo_task = True
 
     def _run_clue_flow(self):
-        """跑一次完整会客室流程。
-
-        定时趴体（线索交流结束后触发）和手动「线索任务」共用这一条路径。
-        clue_new() 根据界面更新线索交流结束时间；未读到新结果时保留已有观测。
-        完成后刷新 last_clue，失败时保留原任务和检查时间。
-        """
         task = getattr(self, "task", None)
-        continuation = getattr(task, "credit_shop_continuation", None)
-        if continuation is not None:
-            result = self._run_clue_shop(resume=continuation)
+        if getattr(task, "credit_shop_continuation", None) is not None:
+            result = self._continue_clue_shop(task)
         else:
-            result = self.clue_new()
+            try:
+                result = self.clue_new()
+            except CreditShopIncomplete:
+                self.last_clue = datetime.now()
+                raise
+            if result is False:
+                self._retain_clue_access_record_failure(task)
+            else:
+                self.last_clue = datetime.now()
         if result is False:
-            if task is not None and task.type in (TaskTypes.CLUE, TaskTypes.CLUE_PARTY):
-                task.__dict__.pop("credit_shop_pending", None)
-                task.clue_access_record_pending = True
-                self._retain_failed_task(
-                    task,
-                    "访问记录关闭未确认",
-                    ("meeting",),
-                    dependency=True,
-                    log_group="clue",
-                )
             return False
-        self.last_clue = datetime.now()
         self.skip(["collect_notification"])
+
+    def _clue_receipt_observation(self):
+        revision = getattr(self.op_data, "room_observations", {}).get("meeting", 0)
+        scene = getattr(self.recog, "scene", None)
+        frame = getattr(self.recog, "_img", None)
+        if frame is None or scene not in CLUE_RECEIPT_SCENES:
+            scene = None
+        card = None
+        if scene == Scene.CLUE_RECEIVE:
+            try:
+                card = clue_card_number(frame[122:338, 1305:1467])
+            except (OSError, cv2.error):
+                # 原异常可能正是模板无法读取，保留失败任务时只记未知编号。
+                pass
+        return {"room": revision, "scene": scene, "card": card}
+
+    @staticmethod
+    def _resume_clue_receipt(task, current):
+        previous = task.execution_failure["snapshot"]
+        if (
+            current["room"] > previous["room"]
+            or current["scene"] not in (None, previous["scene"])
+            or current["card"] not in (None, previous["card"])
+        ):
+            del task.execution_failure
+            del task.clue_receipt_pending
+            task.execution_retained = True
+
+    def _retain_clue_receipt_failure(self, task, error):
+        task.clue_receipt_pending = True
+        self._retain_failed_task(
+            task, str(error), ("meeting",), dependency=True, log_group="clue"
+        )
+
+    def _retain_clue_access_record_failure(self, task):
+        if task is not None and task.type in (TaskTypes.CLUE, TaskTypes.CLUE_PARTY):
+            task.__dict__.pop("credit_shop_pending", None)
+            task.clue_access_record_pending = True
+            self._retain_failed_task(
+                task,
+                "访问记录关闭未确认",
+                ("meeting",),
+                dependency=True,
+                log_group="clue",
+            )
+
+    def _continue_clue_shop(self, task):
+        result = self._run_clue_shop(resume=task.credit_shop_continuation)
+        if result is False:
+            self._retain_clue_access_record_failure(task)
+        else:
+            task.__dict__.pop("credit_shop_pending", None)
+            task.__dict__.pop("credit_shop_continuation", None)
+        return result
+
+    def _resume_queued_clue_shop(self):
+        task = next(
+            (
+                task
+                for task in getattr(self, "tasks", ())
+                if task.type in (TaskTypes.CLUE, TaskTypes.CLUE_PARTY)
+                and getattr(task, "credit_shop_continuation", None) is not None
+            ),
+            None,
+        )
+        if task is None:
+            return False
+        if task.time > datetime.now():
+            return True
+        if pending := getattr(task, "credit_shop_pending", None):
+            if self.scene() not in (
+                Scene.SHOP_CREDIT,
+                Scene.SHOP_CREDIT_CONFIRM,
+                Scene.MATERIEL,
+            ):
+                self.scene_graph_navigation(Scene.SHOP_CREDIT)
+            if not CreditShop.can_resume(self.recog, pending):
+                return True
+            task.__dict__.pop("execution_failure", None)
+        elif getattr(task, "execution_failure", None):
+            return True
+        try:
+            result = self._continue_clue_shop(task)
+        except CreditShopIncomplete as error:
+            self._retain_credit_shop_failure(task, error)
+        else:
+            if result is not False:
+                self.tasks[:] = [queued for queued in self.tasks if queued is not task]
+        return True
 
     def _run_clue_shop(self, *, settlement_checked=None, resume=None):
         on_demand = (
@@ -12749,12 +12868,11 @@ class BaseSchedulerSolver(
         )
         if on_demand:
             kwargs = {"settlement_checked": settlement_checked}
-            if resume is not None:
+            if resume is None:
+                kwargs["resume_queued"] = self._resume_queued_clue_shop
+            else:
                 kwargs["resume"] = resume
-            result = self._run_on_demand_clue_shop(**kwargs)
-            if result is not False:
-                self._clear_credit_shop_pending()
-            return result
+            return self._run_on_demand_clue_shop(**kwargs)
         conf = config.conf
         if getattr(
             conf,
@@ -12762,6 +12880,8 @@ class BaseSchedulerSolver(
             getattr(conf, "maa_mall_enable", True)
             and getattr(conf, "maa_mall_mode", "maa") == "mower",
         ):
+            if resume is None and self._resume_queued_clue_shop():
+                return
             shop_solver = CreditShop(self.device, self.recog)
             try:
                 if resume is None:
@@ -12772,7 +12892,6 @@ class BaseSchedulerSolver(
                 e.continuation = {"on_demand": False, "reward": e.pending_reward}
                 raise
             self.scene_graph_navigation(Scene.INFRA_MAIN)
-        self._clear_credit_shop_pending()
 
     def _clue_receive_credit_capped(self):
         """确认接收页底部显示今日接受信用已达上限。"""
@@ -12797,6 +12916,7 @@ class BaseSchedulerSolver(
             if not self._clue_access_record_cleared():
                 return False
             self._clue_access_record_exhausted = False
+        receiving_friend_clue = False
         try:
             settlement_checked = None
             logger.info("基建：线索", extra={"log_group": "clue"})
@@ -12906,6 +13026,7 @@ class BaseSchedulerSolver(
                 return None
 
             while ctm.task:
+                receiving_friend_clue = False
                 scene = self.scene()
 
                 if scene == Scene.INFRA_DETAILS:
@@ -13094,6 +13215,7 @@ class BaseSchedulerSolver(
                     if ctm.task != "receive":
                         self.ctap(exit_pos)
                         continue
+                    receiving_friend_clue = True
                     self.wait_product_complete(log_group="clue")
                     if self.scene() != Scene.CLUE_RECEIVE:
                         continue
@@ -13125,15 +13247,16 @@ class BaseSchedulerSolver(
                         name_img = cv2.copyMakeBorder(
                             name_img, 48, 48, 48, 48, cv2.BORDER_REPLICATE
                         )
-                        name = rapidocr.engine(
+                        sender_rows = rapidocr.engine(
                             name_img,
                             use_det=True,
                             use_cls=False,
                             use_rec=True,
-                        )[0][0][1]
-                        name = name.strip() if name else "好友"
+                        )[0]
+                        name = (sender_rows[0][1] or "").strip() if sender_rows else ""
                         logger.info(
-                            f"接收{name}的{clue}号线索", extra={"log_group": "clue"}
+                            f"接收{name or '好友'}的{clue}号线索",
+                            extra={"log_group": "clue"},
                         )
                         self.tap(name_scope)
                     else:
@@ -13347,6 +13470,8 @@ class BaseSchedulerSolver(
         except Exception as e:
             save_exception(e)
             logger.exception(e, extra={"log_group": "clue"})
+            if receiving_friend_clue:
+                raise FriendClueReceiptIncomplete(f"接收好友线索中断：{e}") from e
             return
 
     def adjust_order_time(self, accelerate, room, *, order_tasks=None):
@@ -19370,11 +19495,13 @@ class BaseSchedulerSolver(
             self.tasks.append(self.task)
         return False
 
-    def _run_order_dorm_fits(self, room):
+    def _should_prepare_run_order_dorm(self, room):
         task = self.task
         conf = config.conf
-        if task.adjusted or conf.run_order_buffer_time <= 0:
+        if task.adjusted:
             return True
+        if conf.run_order_buffer_time <= 0:
+            return False
         start = getattr(task, "run_order_calibrated_time", task.time)
         confirm_at = start + timedelta(
             seconds=run_order_entry_seconds(task, conf)
@@ -19411,10 +19538,10 @@ class BaseSchedulerSolver(
             if (
                 room not in pending
                 and room not in saved_plan
-                and not self._run_order_dorm_fits(room)
+                and not self._should_prepare_run_order_dorm(room)
             ):
                 logger.info(
-                    "跑单确认前时间不足，跳过%s补位，直接前往%s",
+                    "本次跑单跳过%s补位，直接前往%s",
                     self.translate_room(room),
                     self.translate_room(task.meta_data),
                     extra={"log_room": room},
@@ -20128,6 +20255,7 @@ class BaseSchedulerSolver(
         if msg == 3:
             tasks.clear()
 
+    @maa_control.execution()
     def run_maa_event_shop(self, deadline, *, manual=False):
         from time import monotonic
 
@@ -20233,6 +20361,10 @@ class BaseSchedulerSolver(
                 return
         try:
             self.initialize_maa()
+            if config.stop_mower.is_set():
+                raise MowerExit
+            if config.stop_maa.is_set():
+                return
             if defer_for_refresh():
                 return False
             task_id = self.MAA.append_task("Custom", shop_params(settings))
@@ -20241,6 +20373,10 @@ class BaseSchedulerSolver(
             progress = self.maa_event_shop_task = ShopTaskProgress(task_id)
             if defer_for_refresh():
                 return False
+            if config.stop_mower.is_set():
+                raise MowerExit
+            if config.stop_maa.is_set():
+                return
             if not self.MAA.start():
                 raise ValueError("MAA 活动商店任务启动失败")
             while self.MAA.running():
@@ -20678,7 +20814,6 @@ class BaseSchedulerSolver(
         if os.environ.get("MOWER_ANDROID") == "1":
             from mower_android.maa import Asst
 
-            config.stop_maa.clear()
             self.maa_callback = MaaCallbackLog()
             self.MAA = VerifiedAsst(Asst, config.conf.maa_path, callback)
             self.stages = []
@@ -20717,7 +20852,6 @@ class BaseSchedulerSolver(
             return
         from arknights_mower.utils.maa_runtime import load_maa_with_navigation
 
-        config.stop_maa.clear()
         conf = config.conf
         path = pathlib.Path(resolve_config_path(conf.maa_path))
         self.maa_callback = MaaCallbackLog()
@@ -20927,8 +21061,9 @@ class BaseSchedulerSolver(
             return None
 
     def maa_stop(self, stop=True):
+        stopped = None
         if stop:
-            self.MAA.stop()
+            stopped = self.MAA.stop()
             clear_maa_observations(self)
         battle_inventory_active.clear()
         logger.debug(stage_drop, extra={"log_group": "maa-runtime"})
@@ -20940,25 +21075,10 @@ class BaseSchedulerSolver(
                 body_is_html=True,
             )
             self.drop_send = True
+        return stopped
 
     def release_maa(self):
-        """关闭本轮桌面工作进程，Android 核心继续由宿主管理。"""
-        clear_maa_observations(self)
-        if getattr(self, "MAA", None) is not None:
-            try:
-                close = getattr(self.MAA, "close", None)
-                if close is not None:
-                    close()
-            except Exception:
-                logger.exception(
-                    "关闭 MAA 工作进程失败", extra={"log_group": "maa-runtime"}
-                )
-        self.MAA = None
-        self.maa_copilot_task = None
-        self.maa_paradox_task = None
-        self.maa_sss_task = None
-        self.maa_blackflow_task = None
-        self.maa_event_shop_task = None
+        return maa_control.release(self)
 
     def append_maa_theme_task(self):
         """将主题恢复追加到当前队列，由调用者统一启动并处理停止。"""
@@ -21114,6 +21234,23 @@ class BaseSchedulerSolver(
         mall_action=None,
         outer_idle_loop=False,
     ):
+        with maa_control.execution():
+            result = self._run_maa_plan(
+                tasks,
+                one_time,
+                manual=manual,
+                long_task=long_task,
+                mall_action=mall_action,
+                outer_idle_loop=outer_idle_loop,
+            )
+        # 正常休息已经离开 MAA 执行范围，唤醒故障仍交回设备恢复。
+        if result is True and not manual and not outer_idle_loop:
+            self.rest_until_next_task()
+        return result
+
+    def _run_maa_plan(
+        self, tasks, one_time, *, manual, long_task, mall_action, outer_idle_loop
+    ):
         """清日常"""
         copilot_run = None
         copilot_conf = None
@@ -21158,6 +21295,8 @@ class BaseSchedulerSolver(
                     and (deadline() - datetime.now()).total_seconds() > 30
                 )
 
+            if config.stop_mower.is_set():
+                raise MowerExit
             if (refresh := self._maa_refresh_deadline()) is not None:
                 return defer_refresh(refresh)
 
@@ -21238,6 +21377,11 @@ class BaseSchedulerSolver(
                 if (refresh := self._maa_refresh_deadline()) is not None:
                     self.maa_stop()
                     return defer_refresh(refresh)
+                if config.stop_mower.is_set():
+                    raise MowerExit
+                if config.stop_maa.is_set():
+                    self.maa_stop()
+                    return not manual
                 self.MAA.start()
                 stop_time = None
                 if one_time:
@@ -21758,10 +21902,11 @@ class BaseSchedulerSolver(
                         self.report_maa_progress()
                         self.recog.update()
                         self.recog.save_screencap(None)
+                        if config.stop_mower.is_set():
+                            raise MowerExit
                         if (
                             deadline() - datetime.now() < timedelta(seconds=30)
                             or config.stop_maa.is_set()
-                            or config.stop_mower.is_set()
                         ):
                             self.maa_stop()
                             large_task_interrupted = True
@@ -21815,24 +21960,7 @@ class BaseSchedulerSolver(
                 defer_refresh(refresh)
             self.release_maa()
         except MowerExit:
-            try:
-                try:
-                    if getattr(self, "MAA", None) is not None:
-                        self.maa_stop()
-                        logger.info("停止MAA", extra={"log_group": "maa-integration"})
-                finally:
-                    if (
-                        large_task_started or shop_started
-                    ) and config.stop_mower.is_set():
-                        try:
-                            self.device.exit_after_task_stop()
-                        except Exception:
-                            logger.exception(
-                                "停止大型任务后关闭游戏失败",
-                                extra={"log_group": "maa-integration"},
-                            )
-            finally:
-                self.release_maa()
+            maa_control.stop_for_mower_exit(self, large_task_started, shop_started)
             raise
         except (DeviceRecoveryError, SharedADBError):
             try:
@@ -21887,16 +22015,11 @@ class BaseSchedulerSolver(
                 large_task_started = False
             running_long_task = False
             self.recog.last_scene = None
-            if not outer_idle_loop:
-                self.rest_until_next_task()
         else:
-            # 空闲唤醒故障交回设备恢复，不能作为 MAA 任务故障报告。
             battle_inventory_active.clear()
             if large_task_started:
                 resume_dorm_releases(self)
                 large_task_started = False
-            if not manual and not outer_idle_loop:
-                self.rest_until_next_task()
         finally:
             if large_task_started:
                 resume_dorm_releases(self)
@@ -22509,403 +22632,7 @@ class BaseSchedulerSolver(
             )
 
     def mower_plan_solver(self, one_time=False, *, manual=False):
-        activity_started = False
-        try:
-            from arknights_mower.solvers.manual_tasks import manual_task_deadline
-
-            conf = config.conf
-            followup_due = (
-                self.local_operation_followup_time is not None
-                and datetime.now() >= self.local_operation_followup_time
-            )
-            if followup_due:
-                self.local_operation_followup_time = None
-            logger.debug(
-                "start mower_plan_solver | one_time=%s | followup_due=%s | last_execution=%s | current_tasks=%s",
-                one_time,
-                followup_due,
-                self.last_execution["maa"],
-                len(self.tasks),
-                extra={"log_group": "local-operation"},
-            )
-            if (
-                not one_time
-                and not manual
-                and not followup_due
-                and self.last_execution["maa"] is not None
-                and (
-                    delta := (
-                        timedelta(hours=conf.maa_gap)
-                        + self.last_execution["maa"]
-                        - datetime.now()
-                    )
-                )
-                > timedelta()
-            ):
-                logger.info(
-                    "%s后开始刷理智",
-                    format_time(delta.total_seconds()),
-                    extra={"log_group": "local-operation"},
-                )
-            else:
-                observe_activity(self, "stage-plan", "mower", "running")
-                activity_started = True
-                stages, _ = self.mower_stage_plan()
-                logger.debug(
-                    f"local operation plan: {stages}",
-                    extra={"log_group": "local-operation"},
-                )
-                if stages:
-                    logger.info(
-                        "开始刷理智：%s",
-                        "、".join(stages),
-                        extra={"log_group": "local-operation"},
-                    )
-                next_task_time = (
-                    datetime.now() + timedelta(days=1)
-                    if one_time
-                    else manual_task_deadline(self)
-                    if manual
-                    else self.tasks[0].time
-                )
-                logger.debug(
-                    "local operation scheduling window | next_task_time=%s | one_time=%s",
-                    next_task_time.strftime("%Y-%m-%d %H:%M:%S"),
-                    one_time,
-                    extra={"log_group": "local-operation"},
-                )
-
-                executed_any = False
-                inventory_unconfirmed = False
-                skipped_stages = set()
-                threshold_control_failed = False
-                threshold_control_reason = ""
-                next_threshold_time = None
-                simulated_current_ap = None
-                threshold = 0
-
-                if stages and is_game_date(
-                    getattr(conf, "medicine_use_all_date", None)
-                ):
-                    threshold_control_failed = True
-                    threshold_control_reason = "use_all_medicine"
-                    logger.info(
-                        "今天允许使用全部理智药，按游戏内剩余理智刷关",
-                        extra={"log_group": "local-operation"},
-                    )
-                elif stages:
-                    player_info = PlayerInfoClient()
-                    snapshot = player_info.get_first_available_snapshot()
-                    if snapshot is None:
-                        logger.warning(
-                            "没有读取到森空岛的理智，这次不按体力阈值计算作战次数",
-                            extra={"log_group": "local-operation"},
-                        )
-                        threshold_control_failed = True
-                        threshold_control_reason = "missing_player_info"
-                    else:
-                        player_info.log_snapshot(snapshot)
-                        # Fetch SKLand AP once before operation starts; after this point
-                        # all AP changes are simulated locally by OperationSolver.
-                        simulated_current_ap = snapshot.current_ap
-                        threshold = max(
-                            0,
-                            int(
-                                getattr(
-                                    config.conf.maa_weekly_plan[get_server_weekday()],
-                                    "sanity_threshold",
-                                    0,
-                                )
-                                or 0
-                            ),
-                        )
-                        logger.debug(
-                            "loaded local operation sanity context | skland_seed_ap=%s | threshold=%s | maa_gap=%s",
-                            simulated_current_ap,
-                            threshold,
-                            conf.maa_gap,
-                            extra={"log_group": "local-operation"},
-                        )
-                        if threshold <= 0:
-                            logger.info(
-                                "今天的体力阈值为 0，这次把当前理智刷完",
-                                extra={"log_group": "local-operation"},
-                            )
-                            threshold_control_failed = True
-                            threshold_control_reason = "threshold_non_positive"
-                        if any(
-                            self.mower_stage_ap_cost(stage) is None for stage in stages
-                        ):
-                            missing = [
-                                stage
-                                for stage in stages
-                                if self.mower_stage_ap_cost(stage) is None
-                            ]
-                            logger.error(
-                                f"关卡信息未找到，无法获取体力消耗: {missing}，"
-                                "请在「刷理智周计划」中设置 AP fallback（关卡体力消耗默认值）",
-                                extra={"log_group": "local-operation"},
-                            )
-                            logger.warning(
-                                "有关卡缺少体力消耗，这次不按体力阈值计算作战次数",
-                                extra={"log_group": "local-operation"},
-                            )
-                            threshold_control_failed = True
-                            threshold_control_reason = "missing_ap_cost"
-
-                if not stages:
-                    logger.info(
-                        "今天没有需要刷的关卡，跳过刷理智",
-                        extra={"log_group": "local-operation"},
-                    )
-                    self.clear_local_operation_followups()
-                else:
-                    mode = "fallback" if threshold_control_failed else "threshold"
-                    logger.debug(
-                        "enter local operation stage loop | mode=%s | reason=%s",
-                        mode,
-                        threshold_control_reason or "",
-                        extra={"log_group": "local-operation"},
-                    )
-                    self.back_to_index()
-                    if threshold_control_failed:
-                        self.clear_local_operation_followups()
-
-                    attempted_stages = set()
-                    attempted_growth = set()
-                    while True:
-                        stages, growth = self.mower_stage_plan(
-                            excluded_stages=attempted_stages,
-                            attempted_growth=attempted_growth,
-                        )
-                        if not stages:
-                            break
-                        stage = stages[0]
-                        growth_rule = growth.rules.get(stage) if growth else None
-                        if growth_rule:
-                            attempted_growth.add((growth.char_id, stage))
-                        else:
-                            attempted_stages.add(stage)
-                        if manual:
-                            next_task_time = manual_task_deadline(self)
-                        if next_task_time - datetime.now() < timedelta(minutes=5):
-                            logger.info(
-                                "离下一个任务开始不到 5 分钟，结束本次刷关",
-                                extra={"log_group": "local-operation"},
-                            )
-                            break
-
-                        if (
-                            not threshold_control_failed
-                            and self.mower_stage_ap_cost(stage) is None
-                        ):
-                            threshold_control_failed = True
-                            threshold_control_reason = "missing_ap_cost"
-                            mode = "fallback"
-                            self.clear_local_operation_followups()
-                            logger.warning(
-                                "%s 缺少体力消耗，接下来不按体力阈值计算作战次数",
-                                stage,
-                                extra={"log_group": "local-operation"},
-                            )
-
-                        ap_cost, target_total_runs, projection = (
-                            self.get_local_operation_stage_target(
-                                stage,
-                                simulated_current_ap,
-                                threshold_control_failed,
-                                threshold,
-                                conf.maa_gap,
-                            )
-                        )
-
-                        if threshold_control_failed:
-                            logger.debug(
-                                "local operation fallback evaluation | stage=%s | ap_cost=%s | simulated_current_ap=%s | target_total_runs=%s",
-                                stage,
-                                ap_cost,
-                                simulated_current_ap,
-                                target_total_runs,
-                                extra={"log_group": "local-operation"},
-                            )
-                        else:
-                            logger.debug(
-                                "local operation threshold evaluation | stage=%s | ap_cost=%s | simulated_current_ap=%s | threshold=%s | projection_minutes=%s | projected_ap=%s | excess_ap=%s | target_total_runs=%s",
-                                stage,
-                                ap_cost,
-                                simulated_current_ap,
-                                threshold,
-                                projection.projection_minutes,
-                                projection.projected_ap,
-                                projection.excess_ap,
-                                target_total_runs,
-                                extra={"log_group": "local-operation"},
-                            )
-
-                        if (
-                            simulated_current_ap is not None
-                            and ap_cost is not None
-                            and simulated_current_ap < ap_cost
-                        ):
-                            logger.info(
-                                "估算剩余理智为 %s，不够打一次 %s（每次消耗 %s 理智），跳过这一关",
-                                simulated_current_ap,
-                                stage,
-                                ap_cost,
-                                extra={"log_group": "local-operation"},
-                            )
-                            continue
-                        if target_total_runs is not None and target_total_runs <= 0:
-                            logger.info(
-                                "预计 %s内理智不会超过体力阈值 %s，跳过 %s",
-                                format_time(projection.projection_minutes * 60),
-                                threshold,
-                                stage,
-                                extra={"log_group": "local-operation"},
-                            )
-                            continue
-
-                        stage_run_result = self.run_local_operation_stage(
-                            stage=stage,
-                            next_task_time=next_task_time,
-                            simulated_current_ap=simulated_current_ap,
-                            ap_cost=ap_cost,
-                            target_total_runs=target_total_runs,
-                            mode=mode,
-                            threshold=None if threshold_control_failed else threshold,
-                            inventory_limit_rules=[growth_rule]
-                            if growth_rule
-                            else None,
-                        )
-                        simulated_current_ap = stage_run_result["simulated_current_ap"]
-                        executed_any = executed_any or stage_run_result["executed_any"]
-                        if stage_run_result.get("inventory_unconfirmed", False):
-                            inventory_unconfirmed = True
-                            self.clear_local_operation_followups()
-                        if stage_run_result.get("annihilation_skipped", False):
-                            skipped_stages.add(stage)
-                        if stage_run_result["should_break"]:
-                            break
-
-                    # A skipped Annihilation stage gets no follow-up from this
-                    # dispatch; the next dispatch checks it again.
-                    remaining_stages, _ = self.mower_stage_plan(
-                        excluded_stages=skipped_stages
-                    )
-                    if not remaining_stages:
-                        self.clear_local_operation_followups()
-                    if (
-                        remaining_stages
-                        and not inventory_unconfirmed
-                        and not threshold_control_failed
-                        and not one_time
-                        and not manual
-                        and simulated_current_ap is not None
-                    ):
-                        projection = build_sanity_projection(
-                            simulated_current_ap,
-                            threshold,
-                            conf.maa_gap,
-                        )
-                        next_threshold_time = compute_next_threshold_time(
-                            simulated_current_ap,
-                            threshold,
-                        )
-                        if projection.excess_ap > 0:
-                            next_threshold_time = max(
-                                datetime.now() + timedelta(minutes=1),
-                                next_threshold_time,
-                            )
-                        logger.debug(
-                            "computed local operation follow-up time | simulated_current_ap=%s | threshold=%s | projection_minutes=%s | projected_ap=%s | excess_ap=%s | next_threshold_time=%s",
-                            simulated_current_ap,
-                            threshold,
-                            projection.projection_minutes,
-                            projection.projected_ap,
-                            projection.excess_ap,
-                            next_threshold_time.strftime("%Y-%m-%d %H:%M:%S")
-                            if next_threshold_time is not None
-                            else None,
-                            extra={"log_group": "local-operation"},
-                        )
-                        logger.info(
-                            "本地刷关阈值复查安排在 %s",
-                            next_threshold_time.strftime("%m-%d %H:%M"),
-                            extra={"log_group": "local-operation"},
-                        )
-                        self.upsert_local_operation_followup(next_threshold_time)
-
-                finish_running_observations(
-                    self,
-                    "mower",
-                    key="stage-plan",
-                    outcome="checked",
-                    reason="plan_checked",
-                )
-                if skipped_stages:
-                    # 关卡检查已结束，领取任务奖励失败时仍保留本次剿灭检查时间。
-                    self.last_execution["maa"] = datetime.now()
-                logger.debug(
-                    "run mission solver after local operation",
-                    extra={"log_group": "local-operation"},
-                )
-                with activity_observation(
-                    self, "mission", "mower", stopped_exceptions=(MowerExit,)
-                ):
-                    MissionSolver(self.device, self.recog).run()
-                # A skipped Annihilation stage counts as a local run, so the next
-                # check waits for maa_gap instead of the next main-loop pass.
-                if executed_any or inventory_unconfirmed or skipped_stages:
-                    self.last_execution["maa"] = datetime.now()
-                    logger.debug(
-                        f"record local task execution time: {self.last_execution['maa']}",
-                        extra={"log_group": "local-operation"},
-                    )
-                else:
-                    logger.debug(
-                        "local operation finished without executing any stage",
-                        extra={"log_group": "local-operation"},
-                    )
-
-            self._refresh_workshop_inventory()
-            scheduling(self.tasks, op_data=getattr(self, "op_data", None))
-        except (MowerExit, DeviceRecoveryError, SharedADBError):
-            if activity_started:
-                finish_running_observations(
-                    self,
-                    "mower",
-                    key="stage-plan",
-                    outcome="stopped",
-                    reason="interrupted",
-                )
-            raise
-        except Exception as e:
-            if activity_started:
-                finish_running_observations(
-                    self,
-                    "mower",
-                    key="stage-plan",
-                    outcome="error",
-                    reason="exception",
-                )
-            if is_memory_error(e):
-                raise
-            save_exception(e)
-            logger.exception(e, extra={"log_group": "local-operation"})
-            self.device.exit()
-            send_message(str(e), "本地作战任务出错", level="ERROR")
-            if manual:
-                raise
-            self.check_current_focus()
-        finally:
-            if activity_started:
-                finish_running_observations(
-                    self,
-                    "mower",
-                    key="stage-plan",
-                    outcome="checked",
-                    reason="plan_checked",
-                )
+        return run_local_operation(self, one_time=one_time, manual=manual)
 
     def mail_plan_solver(self):
         if config.conf.check_mail_enable:

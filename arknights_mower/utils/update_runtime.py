@@ -396,9 +396,27 @@ def active_job(directory=None):
 
 def record_task_stop():
     """Keep a user Stop effective across an already accepted replacement job."""
+    order = time.monotonic_ns()
     directory = state_dir()
-    owner = read_json(directory / "active/owner.json", {})
-    if not owner or not process_alive(owner.get("pid")):
+    try:
+        owner = json.loads(
+            (directory / "active/owner.json").read_text(encoding="utf-8")
+        )
+    except FileNotFoundError:
+        return
+    if (
+        not isinstance(owner, dict)
+        or type(owner.get("pid")) is not int
+        or owner["pid"] <= 0
+        or not isinstance(owner.get("id"), str)
+        or not owner["id"]
+    ):
+        raise ValueError("更新作业记录缺少有效的作业标识或进程编号")
+    try:
+        alive = process_alive(owner["pid"])
+    except OverflowError as exc:
+        raise ValueError("更新作业的进程编号无效") from exc
+    if not alive:
         return
     current = next(
         (
@@ -416,23 +434,29 @@ def record_task_stop():
     ):
         write_json(
             directory / "active/task-stops" / f"{current['id']}.json",
-            {"job": owner["id"]},
+            {"job": owner["id"], "order": order},
             sync=True,
         )
 
 
-def task_stop_requested(record, job_id, directory):
+def task_stop_request(record, job_id, directory):
     instance_id = record.get("id")
     if (
         not isinstance(instance_id, str)
         or not instance_id
         or Path(instance_id).name != instance_id
     ):
-        return False
+        return None
     stopped = read_json(
         Path(directory) / "active/task-stops" / f"{instance_id}.json", {}
     )
-    return stopped.get("job") == job_id
+    return (
+        stopped if isinstance(stopped, dict) and stopped.get("job") == job_id else None
+    )
+
+
+def task_stop_requested(record, job_id, directory):
+    return task_stop_request(record, job_id, directory) is not None
 
 
 class LockBusyError(ValueError):
@@ -722,7 +746,7 @@ class RuntimeRegistration:
         self.request = self.directory / "shutdown" / f"{self.id}.json"
         self.running = running or (lambda: False)
         self.idle = lambda: False
-        self.relay_subdomain = None
+        self.relay_status = None
         self.closed = threading.Event()
         self._publication_lock = threading.Lock()
         self.record = {
@@ -780,8 +804,17 @@ class RuntimeRegistration:
                 idle=bool(self.idle()),
                 heartbeat=time.time(),
             )
-            if self.relay_subdomain is not None:
-                self.record["relay_subdomain"] = self.relay_subdomain()
+            if self.relay_status is not None:
+                relay = self.relay_status()
+                self.record.update(
+                    relay_state=relay["state"],
+                    relay_message=relay["message"],
+                    relay_subdomain=relay["url"]
+                    .removeprefix("https://")
+                    .partition(".")[0]
+                    if relay["state"] == "connected"
+                    else "",
+                )
             write_json(self.path, self.record.copy(), sync=True)
 
     def _heartbeat(self):
@@ -816,6 +849,19 @@ class RuntimeRegistration:
 
     def automatic_shutdown_requested(self):
         return read_json(self.request, {}).get("idle_only") is True
+
+    def software_update_shutdown_job(self):
+        request = read_json(self.request, {})
+        job = request.get("job")
+        if (
+            isinstance(job, str)
+            and len(job) == 32
+            and all(character in "0123456789abcdef" for character in job)
+            and read_json(self.directory / "active/owner.json", {}).get("id") == job
+            and (self.directory / "jobs" / job / "job.json").is_file()
+        ):
+            return job
+        return None
 
     def take_commands(self):
         actions = []
@@ -870,6 +916,8 @@ def launch_environment(record, job_id="", background=False):
     env = os.environ.copy()
     env.pop("MOWER_RECOVERY_RUN", None)
     env.pop("MOWER_UPDATE_REPLAN", None)
+    env.pop("MOWER_UPDATE_TASK_STOPPED", None)
+    env.pop("MOWER_UPDATE_TASK_STOP_ORDER", None)
     # A frozen child must initialize its own bootloader/runtime, including after
     # replacement of the bundle. System subprocesses must not inherit private libs.
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"

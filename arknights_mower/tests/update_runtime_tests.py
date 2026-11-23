@@ -271,6 +271,21 @@ class RegistrationIdentityTests(unittest.TestCase):
             "executable": r"C:\Mower\mower.exe",
         }
 
+    def test_software_update_shutdown_matches_only_the_active_installation_job(self):
+        registration = object.__new__(runtime.RuntimeRegistration)
+        registration.directory = self.state
+        registration.request = self.state / "shutdown" / "launch.json"
+        job = "a" * 32
+        runtime.write_json(self.state / "active/owner.json", {"id": job})
+        runtime.write_json(registration.request, {"manager": True})
+        self.assertIsNone(registration.software_update_shutdown_job())
+        runtime.write_json(registration.request, {"job": job})
+        self.assertIsNone(registration.software_update_shutdown_job())
+        runtime.write_json(self.state / "jobs" / job / "job.json", {"id": job})
+        self.assertEqual(registration.software_update_shutdown_job(), job)
+        runtime.write_json(self.state / "active/owner.json", {"id": "b" * 32})
+        self.assertIsNone(registration.software_update_shutdown_job())
+
     @unittest.skipUnless(sys.platform == "win32", "Windows manager registration")
     def test_manager_can_start_after_legacy_registration_pid_is_reused(self):
         from arknights_mower.utils.manager_instances import InstanceController
@@ -792,6 +807,24 @@ class RuntimeRegistrationTests(unittest.TestCase):
         self.registration = runtime.RuntimeRegistration("instance", name="test")
         runtime.atexit.unregister(self.registration.close)
         self.addCleanup(self.registration.close)
+
+    def test_relay_heartbeat_clears_link_on_disconnect(self):
+        status = {
+            "state": "connected",
+            "message": "中转已连接",
+            "url": "https://trial.free.mower.work:58000",
+        }
+        self.registration.relay_status = status.copy
+        self.registration.publish()
+        self.assertEqual(
+            runtime.read_json(self.registration.path)["relay_subdomain"], "trial"
+        )
+        status.update(state="reconnecting", message="连接已断开，稍后重新连接", url="")
+        self.registration.publish()
+        record = runtime.read_json(self.registration.path)
+        self.assertEqual(record["relay_subdomain"], "")
+        self.assertEqual(record["relay_state"], "reconnecting")
+        self.assertEqual(record["relay_message"], status["message"])
 
     def test_automatic_shutdown_waits_for_current_idle_state(self):
         registration = self.registration

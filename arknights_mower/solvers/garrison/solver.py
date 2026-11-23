@@ -18,19 +18,21 @@ from .upstream import FarmSession, panel_open, strategy_panel
 from .vision import Vision
 
 MATCH_TRANSITION_SECONDS = 60
-RECONNECT_SECONDS = 30
 MATCH_SECONDS = 12 * 60
 
 
 class GarrisonYield(BaseException):
-    """基建任务即将到期，需要归还设备。"""
+    """本轮需要交还设备。"""
+
+    DEADLINE = "排班截止"
+    INSUFFICIENT_MATCH_TIME = "剩余时间不足以开新局"
 
 
 class GarrisonNavigation(SceneGraphSolver):
     def transition(self):
         return True
 
-    def run(self, capture, click, wait):
+    def run(self, capture, click, wait, *, team_exit_pending=False):
         frame = capture()
         if frame.screen == "tutorial":
             raise GarrisonError("请先手动完成卫戍协议教程")
@@ -43,7 +45,12 @@ class GarrisonNavigation(SceneGraphSolver):
             click((1780, 1005))
             frame = wait(lambda f: f.screen == "terminal-garrison", 10)
         click(frame.find("^(?:模拟开放中|模拟中)$").center)
-        return wait(lambda f: f.screen == "lobby", 20)
+        return wait(
+            lambda f: (
+                f.screen == "lobby" or (team_exit_pending and f.screen == "result")
+            ),
+            MATCH_TRANSITION_SECONDS,
+        )
 
 
 class GarrisonSolver:
@@ -71,21 +78,23 @@ class GarrisonSolver:
         self._end = time.monotonic() + 24 * 3600
         self._quick_confirmed = False
         self._theme_checked = False
-        self._restoring_theme = False
         self._entered = False
+        self.yield_reason: str | None = None
 
     def remaining(self):
         if config.stop_mower.is_set():
             raise MowerExit
         seconds = self._end - time.monotonic()
+        reason = "24 小时运行上限"
         if self.deadline is not None:
-            seconds = min(
-                seconds,
-                (self.deadline() - datetime.now()).total_seconds()
-                - (5 if self._restoring_theme else 0),
-            )
-        if seconds <= 0 or config.stop_maa.is_set():
-            raise GarrisonYield
+            until_deadline = (self.deadline() - datetime.now()).total_seconds()
+            if until_deadline <= seconds:
+                reason = GarrisonYield.DEADLINE
+            seconds = min(seconds, until_deadline)
+        if seconds <= 0:
+            raise GarrisonYield(reason)
+        if config.stop_maa.is_set():
+            raise GarrisonYield("用户停止 MAA")
         return seconds
 
     def sleep(self, seconds):
@@ -93,27 +102,28 @@ class GarrisonSolver:
         while time.monotonic() < end:
             csleep(min(0.2, max(0, end - time.monotonic()), self.remaining()))
 
-    def capture(self):
+    def read_frame(self):
         self.remaining()
         self.recog.update()
         frame = self.vision.frame(self.recog.img.copy())
         self.remaining()
         self.last_frame = frame
-        if (
-            not self._restoring_theme
-            and frame.quick
-            and frame.screen
-            in {
-                "mode",
-                "info",
-                "strategy",
-                "squad",
-                "choice",
-                "confirm-ready",
-                "prep",
-                "battle",
-            }
-        ):
+        return frame
+
+    def capture(self):
+        frame = self.read_frame()
+        if self.progress.get("team_exit_pending"):
+            return frame
+        if frame.quick and frame.screen in {
+            "mode",
+            "info",
+            "strategy",
+            "squad",
+            "choice",
+            "confirm-ready",
+            "prep",
+            "battle",
+        }:
             self._quick_confirmed = True
             match = self.progress.get("match") or {}
             if frame.screen != "mode" and (
@@ -144,9 +154,14 @@ class GarrisonSolver:
         return self.wait(predicate, timeout, error=error)
 
     def wait(
-        self, predicate, timeout=8, *, error="操作后没有观察到预期画面，保留当前对局"
+        self,
+        predicate,
+        timeout=8,
+        *,
+        read=None,
+        error="操作后没有观察到预期画面，保留当前对局",
     ):
-        frame = self.wait_for_observation(self.capture, predicate, timeout)
+        frame = self.wait_for_observation(read or self.capture, predicate, timeout)
         if frame is None:
             raise GarrisonError(error)
         return frame
@@ -173,50 +188,69 @@ class GarrisonSolver:
         nav = GarrisonNavigation(self.device, self.recog)
         if frame.screen not in {"terminal-garrison", "unknown"}:
             nav.restart_game()
-        return nav.run(self.capture, self.click, self.wait)
+        return nav.run(
+            self.capture,
+            self.click,
+            self.wait,
+            team_exit_pending=self.progress.get("team_exit_pending", False),
+        )
+
+    def leave_terminated_team(self, frame):
+        def lobby_ready(f):
+            return f.screen == "lobby" and (
+                f.personal_simulation_selected()
+                or f.find("^搜寻队友$", (1150, 900, 1920, 1040))
+            )
+
+        def can_leave(f):
+            return lobby_ready(f) or (f.screen == "result" and f.find("^返回主页$"))
+
+        if not can_leave(frame) and not frame.terminated_team_reconnect():
+            frame = self.wait(
+                lambda f: can_leave(f) or f.terminated_team_reconnect(),
+                MATCH_TRANSITION_SECONDS,
+                read=self.read_frame,
+            )
+        if button := frame.terminated_team_reconnect():
+            self.progress["team_exit_pending"] = True
+            self.persist()
+            self.click(button.center)
+            frame = self.wait(can_leave, MATCH_TRANSITION_SECONDS, read=self.read_frame)
+        if frame.screen == "result":
+            self.text_click(frame, "^返回主页$")
+            frame = self.wait(
+                lobby_ready, MATCH_TRANSITION_SECONDS, read=self.read_frame
+            )
+        self.progress.pop("team_exit_pending")
+        self.persist()
+        return frame
 
     def prepare_theme(self, frame):
+        if frame.terminated_team_reconnect() or (
+            self.progress.get("team_exit_pending") and frame.screen != "theme"
+        ):
+            frame = self.leave_terminated_team(frame)
         panel = theme.open_equipped(self, frame)
-        original = theme.equipped(panel)
-        if original != theme.DEFAULT_THEME:
-            if not self.progress.get("original_theme"):
-                self.progress["original_theme"] = original
-                self.persist()
+        if theme.equipped(panel) != theme.DEFAULT_THEME:
             theme.apply(self, panel, theme.DEFAULT_THEME)
         self.click((65, 58))
         lobby = self.wait(lambda f: f.screen == "lobby")
         self._theme_checked = True
         return lobby
 
-    def restore_theme(self):
-        name = self.progress.get("original_theme")
-        if not name or config.stop_mower.is_set() or config.stop_maa.is_set():
-            return
-        self._restoring_theme = True
-        self._end = min(self._end, time.monotonic() + 90)
-        try:
-            panel = theme.open_equipped(self, self.theme_lobby(self.capture()))
-            theme.apply(self, panel, name)
-        except MowerExit:
-            raise
-        except GarrisonYield:
-            logger.info(f"卫戍协议留待下次空档恢复主题「{name}」")
-            return
-        except Exception as exc:
-            raise GarrisonError(f"恢复卫戍协议主题「{name}」失败：{exc}") from exc
-        self.progress.pop("original_theme")
-        self.persist()
-        logger.info(f"已恢复卫戍协议主题「{name}」")
-
     def enter(self):
         frame = self.capture()
         if frame.screen == "tutorial":
             raise GarrisonError("请先手动完成卫戍协议教程")
-        if frame.screen == "result":
+        if frame.screen != "result":
+            frame = self.theme_lobby(frame)
+        if frame.screen == "result" and not self.progress.get("team_exit_pending"):
             return frame
-        return self.prepare_theme(self.theme_lobby(frame))
+        return self.prepare_theme(frame)
 
     def start_or_resume(self, frame):
+        if self.progress.get("team_exit_pending"):
+            return self.leave_terminated_team(frame)
         reconnect = "断线重连|继续模拟|返回模拟|继续作战"
         controls = (1150, 900, 1920, 1040)
         visible = (0, 0, 1920, 1040)
@@ -226,6 +260,8 @@ class GarrisonSolver:
             if f.screen != "lobby":
                 return None
             if f.find(reconnect, visible):
+                if f.terminated_team_reconnect():
+                    return "terminated_team"
                 if f.find(reconnect, controls) and f.personal_simulation_selected():
                     return "resume"
                 return None
@@ -269,6 +305,8 @@ class GarrisonSolver:
                     error="复核后仍未确认大厅模式或对局入口，已保留对局",
                 )
                 action = lobby_action(frame)
+            if action == "terminated_team":
+                return self.leave_terminated_team(frame)
             if action == "switch":
                 self.text_click(frame, "^个人模拟$", personal)
                 frame = self.wait(
@@ -299,13 +337,13 @@ class GarrisonSolver:
                         "confirm-ready",
                     }
                 ),
-                RECONNECT_SECONDS,
+                MATCH_TRANSITION_SECONDS,
             )
             if frame.screen != "mode":
                 return frame
         if action == "start":
             if self.remaining() < MATCH_SECONDS:
-                raise GarrisonYield
+                raise GarrisonYield(GarrisonYield.INSUFFICIENT_MATCH_TIME)
             self.text_click(frame, "^极速模拟$", controls)
             frame = self.wait(lambda f: f.screen in {"mode", "info", "strategy"}, 20)
         if frame.screen == "mode":
@@ -315,13 +353,15 @@ class GarrisonSolver:
                 error="复核后仍未确认个人极速模拟的开局按钮，已保留对局",
             )
             if self.remaining() < MATCH_SECONDS:
-                raise GarrisonYield
+                raise GarrisonYield(GarrisonYield.INSUFFICIENT_MATCH_TIME)
             # 点击前写入正在开局，避免取消发生在点击与截图之间时误开第二局。
             self.progress.pop("settlement_counted", None)
             self.progress["match"] = {"phase": "starting"}
             self.persist()
             self.text_click(frame, "^开始模拟$")
-            frame = self.wait(lambda f: f.screen in {"info", "strategy"}, 25)
+            frame = self.wait(
+                lambda f: f.screen in {"info", "strategy"}, MATCH_TRANSITION_SECONDS
+            )
         return frame
 
     @staticmethod
@@ -391,7 +431,9 @@ class GarrisonSolver:
                 for k in strategies.values()
             ):
                 return "completed"
-        return "skip" if wins >= self.target_wins else "play"
+        if wins < self.target_wins:
+            return "play"
+        return "verified" if key is not None else "skip"
 
     def choose_strategy(self, game):
         strategies = {
@@ -399,6 +441,8 @@ class GarrisonSolver:
         }
         self.click((1500, 580))
         page, rows = game.shot(), game.GRID_Y
+        offset = 0
+        checked_rows = {x: [] for x in game.GRID_X}
         skipped_badges = False
         for recheck_panels in (False, True):
             if recheck_panels and not skipped_badges:
@@ -408,6 +452,8 @@ class GarrisonSolver:
                     if not game.GRID_TOP + 60 <= y <= game.GRID_BOTTOM - 40:
                         continue
                     for x in game.GRID_X:
+                        if any(abs(y + offset - row) <= 40 for row in checked_rows[x]):
+                            continue
                         if (
                             not recheck_panels
                             and self.match_limit is None
@@ -424,6 +470,8 @@ class GarrisonSolver:
                             return frame
                         game.tap(x, y, 0.7)
                         action = self.read_strategy_action(game, strategies)
+                        if action == "verified":
+                            checked_rows[x].append(y + offset)
                         if action == "completed":
                             return None
                         if action == "play":
@@ -442,7 +490,13 @@ class GarrisonSolver:
                 next_page = self.scroll_strategy_page(game, backwards=recheck_panels)
                 if next_page is None:
                     break
-                page, rows = next_page
+                page, rows, shift = next_page
+                if shift is None:
+                    # Unknown page alignment cannot identify previously opened cards.
+                    checked_rows = {x: [] for x in game.GRID_X}
+                    offset = 0
+                else:
+                    offset += shift
         raise GarrisonError("本次未找到可刷策略，部分胜场仍待核对")
 
     def scroll_strategy_page(self, game, *, backwards):
@@ -459,7 +513,7 @@ class GarrisonSolver:
                 return None
             rows = game.detect_rows(after)
             if any(game.GRID_TOP + 60 <= y <= game.GRID_BOTTOM - 40 for y in rows):
-                return after, rows
+                return after, rows, shift
             return None
 
         return self.wait_for_observation(read, bool, 4)
@@ -479,15 +533,13 @@ class GarrisonSolver:
             self.remaining()
             return False
 
+        if goal_reached(self.progress, self.target_wins, self.match_limit):
+            return
         if self.vision is None:
             rapidocr.initialize_ocr()
             self.vision = Vision(rapidocr.engine)
         try:
             with device_io_budget(self.remaining), cancellation_scope(cancelled):
-                if goal_reached(self.progress, self.target_wins, self.match_limit):
-                    self._entered = True
-                    self.restore_theme()
-                    return
                 session = FarmSession(self)
                 self._entered = True
                 try:
@@ -495,9 +547,8 @@ class GarrisonSolver:
                     self.play(session.game, frame)
                 finally:
                     session.release()
-                if goal_reached(self.progress, self.target_wins, self.match_limit):
-                    self.restore_theme()
-        except GarrisonYield:
+        except GarrisonYield as exc:
+            self.yield_reason = str(exc) or None
             logger.info("卫戍协议交还设备，本次空档结束")
         finally:
             self.leave_match()
@@ -568,7 +619,7 @@ class GarrisonSolver:
                             "strategy",
                         }
                     ),
-                    RECONNECT_SECONDS,
+                    MATCH_TRANSITION_SECONDS,
                 )
                 continue
             if frame.screen == "info":
@@ -627,8 +678,11 @@ class GarrisonSolver:
                     and self.progress.get("matches_played", 0) >= self.match_limit
                 ):
                     return
-                frame = self.wait(lambda f: f.screen == "lobby", 20)
+                frame = self.wait(
+                    lambda f: f.screen == "lobby", MATCH_TRANSITION_SECONDS
+                )
                 if self.remaining() < MATCH_SECONDS:
+                    self.yield_reason = GarrisonYield.INSUFFICIENT_MATCH_TIME
                     return
                 if self.match_limit is None and self.progress["attempts"] >= 200:
                     raise GarrisonError("已尝试两百局，请核对策略进度")

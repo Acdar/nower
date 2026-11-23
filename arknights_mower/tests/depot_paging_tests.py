@@ -53,8 +53,7 @@ def paged(monkeypatch):
             solver.recog.img[140:950] = 0
 
     solver.swipe_noinertia = Mock(side_effect=swipe)
-    solver._wait_for_depot_ready = Mock(return_value=True)
-    solver._category_selected = Mock(return_value=True)
+    solver._wait_for_depot_page = lambda *_: solver.recog.img.copy()
     monkeypatch.setattr(module, "monotonic", lambda: state.clock)
     return SimpleNamespace(solver=solver, state=state)
 
@@ -71,17 +70,14 @@ def test_category_paging_uses_standard_drag_and_slower_boundary_checks(paged):
     solver = paged.solver
     original_swipe = solver.swipe_noinertia.side_effect
 
-    def send_swipe(points, *, durations, up_wait, capture):
+    def send_swipe(points, *, durations, up_wait):
         (x0, y0), *_, (x1, y1) = points
         movement = (x1 - x0, y1 - y0)
         assert durations == [200, {702: 140, 234: 400}[abs(movement[0])], 200]
         assert up_wait == 400
-        assert capture is True
         original_swipe(points[0], movement)
-        return solver.recog.img
 
     solver.device = SimpleNamespace(swipe_ext=Mock(side_effect=send_swipe))
-    solver.recog.set_frame = Mock()
     solver.sleep = Mock()
     solver.swipe_noinertia = module.SceneGraphSolver.swipe_noinertia.__get__(solver)
 
@@ -126,6 +122,28 @@ def test_overlapping_and_short_final_pages_count_each_grid_column_once(paged):
     assert paged.solver.匹配物品一次.call_count == 42
 
 
+def test_missing_columns_prevent_confirming_the_category(paged):
+    frame = paged.state.render()
+    paged.solver._category_frames = Mock(return_value=iter([(0, frame), (2500, frame)]))
+    paged.solver.匹配物品一次 = Mock(return_value=("应急理智顶液", 1))
+
+    with pytest.raises(module._DepotScanIncomplete):
+        paged.solver.分类扫描({})
+
+
+def test_seek_cannot_accept_movement_in_the_opposite_direction(paged):
+    def swipe(*_args, **_kwargs):
+        paged.state.offset = 1500
+        paged.solver.recog.img = paged.state.render()
+
+    paged.solver.swipe_noinertia.side_effect = swipe
+
+    with pytest.raises(module._DepotScanIncomplete):
+        list(paged.solver._category_frames())
+
+    paged.solver.swipe_noinertia.assert_called_once()
+
+
 def test_unmatched_page_movement_does_not_claim_complete_coverage(paged):
     paged.state.corrupt = True
     with pytest.raises(module._DepotScanIncomplete):
@@ -151,14 +169,128 @@ def test_category_timeout_stops_without_yielding_a_complete_scan(paged):
     assert paged.state.moves == [702]
 
 
-@pytest.mark.parametrize("failure", ["scene", "category"])
-def test_lost_depot_or_selected_category_interrupts_paging(paged, failure):
-    if failure == "scene":
-        paged.solver._wait_for_depot_ready.return_value = False
-    else:
-        paged.solver._category_selected.return_value = False
+def observe_after_swipe(monkeypatch, before, updates):
+    solver = module.depotREC.__new__(module.depotREC)
+    solver._category_x = 1063
+    current = SimpleNamespace(scene=module.Scene.DEPOT, category=1063, time=0)
+    solver.recog = SimpleNamespace(img=before)
+    captures = iter(updates)
+
+    def update():
+        solver.recog.img, current.scene, current.category = next(captures)
+        solver.recog.gray = cv2.cvtColor(solver.recog.img, cv2.COLOR_RGB2GRAY)
+        current.time += 0.5
+
+    solver.recog.update = Mock(side_effect=update)
+    solver.sleep = Mock(side_effect=lambda _: solver.recog.update())
+    solver.scene = lambda: current.scene
+    solver._category_selected = lambda x: current.category == x
+    solver.swipe_noinertia = Mock(side_effect=lambda *a, **k: solver.recog.update())
+    monkeypatch.setattr(module, "monotonic", lambda: current.time)
+    return solver
+
+
+def test_paging_reads_the_second_matching_post_release_view(paged, monkeypatch):
+    before = paged.state.render()
+    paged.state.offset += 234
+    held = paged.state.render()
+    confirmed = held.copy()
+    confirmed[0, 0] = 1
+    solver = observe_after_swipe(
+        monkeypatch,
+        before,
+        [(held, module.Scene.DEPOT, 1063), (confirmed, module.Scene.DEPOT, 1063)],
+    )
+    solver.recog.update()
+    result = solver._wait_for_depot_page(5)
+    assert np.array_equal(result, confirmed)
+    assert solver.recog.update.call_count == 2
+
+
+def test_first_fresh_view_at_held_position_does_not_hide_late_snapback(
+    paged, monkeypatch
+):
+    before = paged.state.render()
+    paged.state.offset += 234
+    held = paged.state.render()
+    paged.state.offset -= 18
+    settled = paged.state.render()
+    solver = observe_after_swipe(
+        monkeypatch,
+        before,
+        [(held, module.Scene.DEPOT, 1063)] + [(settled, module.Scene.DEPOT, 1063)] * 2,
+    )
+    solver.recog.update()
+
+    result = solver._wait_for_depot_page(5)
+
+    assert np.array_equal(result, settled)
+    assert solver.recog.update.call_count == 3
+
+
+def test_one_fresh_old_view_does_not_confirm_a_boundary(paged, monkeypatch):
+    before = paged.state.render()
+    paged.state.offset += 234
+    settled = paged.state.render()
+    solver = observe_after_swipe(
+        monkeypatch,
+        before,
+        [(before, module.Scene.DEPOT, 1063)]
+        + [(settled, module.Scene.DEPOT, 1063)] * 2,
+    )
+
+    solver.recog.update()
+    result = solver._wait_for_depot_page(5)
+
+    assert np.array_equal(result, settled)
+    assert solver.recog.update.call_count == 3
+
+
+def test_waiting_scene_discards_previous_page_observation(paged, monkeypatch):
+    frame = paged.state.render()
+    solver = observe_after_swipe(
+        monkeypatch,
+        frame,
+        [(frame, module.Scene.DEPOT, 1063), (frame, module.Scene.CONNECTING, 1063)]
+        + [(frame, module.Scene.DEPOT, 1063)] * 2,
+    )
+    solver.recog.update()
+
+    assert np.array_equal(solver._wait_for_depot_page(5), frame)
+    assert solver.recog.update.call_count == 4
+
+
+@pytest.mark.parametrize(
+    "scene,category", [(module.Scene.INDEX, 1063), (module.Scene.DEPOT, 1298)]
+)
+def test_lost_depot_or_selected_category_interrupts_paging(
+    paged, monkeypatch, scene, category
+):
+    before = paged.state.render()
+    solver = observe_after_swipe(
+        monkeypatch,
+        before,
+        [(before, module.Scene.DEPOT, 1063), (before, scene, category)],
+    )
+
     with pytest.raises(module._DepotScanIncomplete):
-        list(paged.solver._category_frames())
+        list(solver._category_frames())
+
+    solver.swipe_noinertia.assert_called_once()
+
+
+def test_category_deadline_bounds_fresh_page_confirmation(paged, monkeypatch):
+    before = paged.state.render()
+    solver = observe_after_swipe(
+        monkeypatch, before, [(before, module.Scene.DEPOT, 1063)]
+    )
+    solver.CATEGORY_SCAN_TIMEOUT = 0.5
+
+    with pytest.raises(module._DepotScanIncomplete):
+        list(solver._category_frames())
+
+    solver.swipe_noinertia.assert_called_once()
+    solver.recog.update.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -180,8 +312,7 @@ def test_recorded_category_highlight_precedes_absence_inference(filename, select
 
 def test_ambiguous_uniform_content_cannot_establish_movement():
     frame = np.full((1080, 1920, 3), 255, dtype=np.uint8)
-    with pytest.raises(module._DepotScanIncomplete):
-        module.depotREC._depot_scroll_distance(frame, frame)
+    assert module.depotREC._depot_motion(frame, frame, -1) == 0
 
 
 def test_recorded_right_boundary_ignores_small_rendering_changes(monkeypatch):
@@ -195,8 +326,7 @@ def test_recorded_right_boundary_ignores_small_rendering_changes(monkeypatch):
     solver = module.depotREC.__new__(module.depotREC)
     solver.recog = SimpleNamespace(img=left)
     solver._category_x = 1063
-    solver._wait_for_depot_ready = Mock(return_value=True)
-    solver._category_selected = Mock(return_value=True)
+    solver._wait_for_depot_page = lambda *_: solver.recog.img.copy()
     moves = iter([left, left, right, boundary, boundary])
 
     def swipe(*_args, **_kwargs):
@@ -217,15 +347,14 @@ def test_recorded_content_movement_is_not_a_boundary(distance):
     shifted = frame.copy()
     shifted[140:950] = np.roll(frame[140:950], distance, axis=1)
 
-    assert not module.depotREC._same_depot_view(frame, shifted)
+    assert module.depotREC._depot_motion(frame, shifted, 1) != 0
 
 
 def replay_consumable_pages(frame, captures):
     solver = module.depotREC.__new__(module.depotREC)
     solver.recog = SimpleNamespace(img=frame)
     solver._category_x = 1063
-    solver._wait_for_depot_ready = Mock(return_value=True)
-    solver._category_selected = Mock(return_value=True)
+    solver._wait_for_depot_page = lambda *_: solver.recog.img.copy()
     frames = iter(captures)
 
     def swipe(*args, **kwargs):
@@ -235,6 +364,108 @@ def replay_consumable_pages(frame, captures):
     pages = list(solver._category_frames())
     swipes = [call.args[1][0] for call in solver.swipe_noinertia.call_args_list]
     return pages, swipes
+
+
+def test_partial_stationary_votes_do_not_confirm_right_boundary():
+    image = cv2.imread(str(FIXTURES / "depot_consume_expiring_20261018.jpg"))
+    source = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    frame = np.full_like(source, 255)
+    icon = source[165:316, 79:294]
+    for x in (781, 1015):
+        frame[165:316, x : x + icon.shape[1]] = icon
+    shifted = np.roll(frame, 234, axis=1)
+
+    with pytest.raises(module._DepotScanIncomplete):
+        replay_consumable_pages(frame, [frame, frame, shifted, shifted])
+
+
+def test_depot_paging_ignores_fixed_background_at_the_edge_of_the_overlap():
+    image = cv2.imread(str(FIXTURES / "depot_consume_expiring_20261018.jpg"))
+    frame = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    shifted = frame.copy()
+    shifted[140:990] = np.roll(frame[140:990], -341, axis=1)
+    shifted[140:990, :32] = frame[140:990, :32]
+
+    pages, swipes = replay_consumable_pages(
+        frame, [frame, frame, shifted, shifted, shifted]
+    )
+
+    assert [offset for offset, _ in pages] == [0, 341]
+    assert swipes == [702, 234, -702, -702, -234]
+
+
+def shift_depot_frame(frame, distance):
+    shifted = frame.copy()
+    shifted[140:990] = cv2.warpAffine(
+        frame[140:990],
+        np.float32([[1, 0, -distance], [0, 1, 0]]),
+        (1920, 850),
+        borderMode=cv2.BORDER_REPLICATE,
+    )
+    return shifted
+
+
+@pytest.mark.parametrize(
+    "filename,distance",
+    [
+        ("depot_consume_expiring_20261018.jpg", 341),
+        ("depot_basic_lmd_20261031.jpg", 340.625),
+    ],
+    ids=["whole-pixel", "fractional"],
+)
+def test_depot_paging_uses_other_icon_blocks_when_central_content_changes(
+    filename, distance
+):
+    image = cv2.imread(str(FIXTURES / filename))
+    frame = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    shifted = shift_depot_frame(frame, distance)
+    # Cover the central icons in the overlap while preserving their labels.
+    shifted[147:322, 559:1059] = 235
+
+    pages, swipes = replay_consumable_pages(
+        frame, [frame, frame, shifted, shifted, shifted]
+    )
+
+    assert [offset for offset, _ in pages] == [0, 341]
+    assert swipes == [702, 234, -702, -702, -234]
+
+
+@pytest.mark.parametrize(
+    "filename,distance,fixed_edge",
+    [
+        ("depot_basic_lmd_20261031.jpg", 340.625, False),
+        ("depot/consume_left_20261117.webp", 340.5, True),
+    ],
+)
+def test_depot_paging_rechecks_labels_after_fractional_movement(
+    filename, distance, fixed_edge
+):
+    image = cv2.imread(str(FIXTURES / filename))
+    frame = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    shifted = shift_depot_frame(frame, distance)
+    if fixed_edge:
+        shifted[140:990, :32] = frame[140:990, :32]
+
+    pages, swipes = replay_consumable_pages(
+        frame, [frame, frame, shifted, shifted, shifted]
+    )
+
+    assert [offset for offset, _ in pages] == [0, pytest.approx(distance, abs=0.5)]
+    assert swipes == [702, 234, -702, -702, -234]
+
+
+def test_depot_paging_rejects_changed_thin_strokes_after_fractional_movement():
+    image = cv2.imread(str(FIXTURES / "depot_basic_lmd_20261031.jpg"))
+    frame = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+    frame[603:648, 486:536] = 32
+    frame[609:639, [506, 509]] = 255
+    shifted = shift_depot_frame(frame, 340.625)
+    # Replace the resampled strokes with dim strokes at different positions.
+    shifted[609:639, 160:185] = 32
+    shifted[609:639, [176, 179]] = 171
+
+    with pytest.raises(module._DepotScanIncomplete):
+        replay_consumable_pages(frame, [frame, frame, shifted, shifted, shifted])
 
 
 @pytest.mark.parametrize("retry_distance", [0, 107])
@@ -274,7 +505,13 @@ def test_single_consumable_with_background_change_confirms_the_boundary():
 
 
 def repeated_stack_pages(
-    label_y, background_change, distinct_columns, *, template_change=False
+    label_y,
+    background_change,
+    distinct_columns,
+    *,
+    template_change=False,
+    edge_label=False,
+    distinct_digit=8,
 ):
     image = cv2.imread(str(FIXTURES / "depot_consume_expiring_20261018.jpg"))
     cell = np.full((1080, 234, 3), 255, dtype=np.uint8)
@@ -283,17 +520,26 @@ def repeated_stack_pages(
         image[165:388, 79:294], cv2.COLOR_BGR2RGB
     )
     label_background = (45, 45, 45) if label_y == 356 else (163, 199, 119)
-    cv2.rectangle(cell, (150, label_y - 26), (207, label_y + 5), label_background, -1)
+    label_left, label_right, digit_right = (
+        (0, 31, 24) if edge_label else (150, 207, 198)
+    )
+    cv2.rectangle(
+        cell,
+        (label_left, label_y - 26),
+        (label_right, label_y + 5),
+        label_background,
+        -1,
+    )
     shelf = np.tile(cell, (1, 10, 1))
     templates = FIXTURES.parent.parent / "resources" / "depot_num"
     digits = {
         value: cv2.imread(str(templates / f"digit_{value}.png"), cv2.IMREAD_GRAYSCALE)
-        for value in (6, 8)
+        for value in (6, distinct_digit)
     }
     for column in range(10):
-        digit = digits[8 if column in distinct_columns else 6]
+        digit = digits[distinct_digit if column in distinct_columns else 6]
         height, width = digit.shape
-        right = column * 234 + 198
+        right = column * 234 + digit_right
         area = shelf[label_y - height : label_y, right - width : right]
         np.maximum(area, digit[:, :, None], out=area)
     frame = shelf[:, :1920].copy()
@@ -346,6 +592,80 @@ def test_repeated_icons_without_a_unique_displacement_stop_the_scan(template_cha
         replay_consumable_pages(frame, [frame, frame, frame, shifted, shifted, shifted])
 
 
+def test_depot_paging_rejects_multiple_valid_fractional_displacements(monkeypatch):
+    frame, _ = repeated_stack_pages(356, False, ())
+    shifted = shift_depot_frame(frame, 234.5)
+    compare_labels = module._same_depot_labels
+    integer_results = []
+    refined_results = []
+
+    def record_compare(before, after, **kwargs):
+        result = compare_labels(before, after, **kwargs)
+        if kwargs.get("unwarped_before") is None:
+            integer_results.append(result)
+        else:
+            refined_results.append(result)
+        return result
+
+    monkeypatch.setattr(module, "_same_depot_labels", record_compare)
+
+    assert module.depotREC._depot_motion(frame, shifted, -1) is None
+
+    assert integer_results and not any(integer_results)
+    assert sum(refined_results) >= 2
+
+
+@pytest.mark.parametrize(
+    "exclude_true_peak", [False, True], ids=["retained", "filtered"]
+)
+def test_repeated_peak_cannot_override_the_true_displacement(
+    monkeypatch, exclude_true_peak
+):
+    frame, _ = repeated_stack_pages(412, False, (1,), distinct_digit=5)
+    shifted = shift_depot_frame(frame, 421.875)
+    # The non-label change makes the 656-pixel peak outscore the real shift.
+    shifted[211:261, 880:965] = 145
+
+    if not exclude_true_peak:
+        assert module.depotREC._depot_motion(frame, shifted, -1) == 422
+        return
+
+    before, after = (
+        cv2.cvtColor(image[140:990], cv2.COLOR_RGB2GRAY) for image in (frame, shifted)
+    )
+    scores = cv2.matchTemplate(
+        after[:, 100:1400], before[:, 900:1400], cv2.TM_CCOEFF_NORMED
+    )[0]
+    # Keep the weaker peaks above the score floor but outside every block's vote.
+    for displacement in (188, 422):
+        position = 800 - displacement
+        scores[position - 8 : position + 9] -= 0.04
+    monkeypatch.setattr(
+        module, "_depot_scroll_block_scores", lambda *_: np.tile(scores, (3, 1))
+    )
+    assert module.depotREC._depot_motion(frame, shifted, -1) is None
+
+
+@pytest.mark.parametrize("label_fragment", ["digit", "horizontal-stroke"])
+def test_repeated_icons_preserve_edge_label_evidence_against_wrong_displacement(
+    label_fragment,
+):
+    distinct_columns = (1,) if label_fragment == "digit" else ()
+    frame, shifted = repeated_stack_pages(412, False, distinct_columns, edge_label=True)
+    if label_fragment == "horizontal-stroke":
+        for image in (frame, shifted):
+            for column in range(0, image.shape[1], 234):
+                image[386:418, column : column + 32] = (163, 199, 119)
+        frame[400:403, 238:259] = 255
+        shifted[400:403, 4:25] = 255
+    # 真实位移为 234 像素，这块变化让 702 像素成为唯一的高分候选。
+    shifted[440:520, 880:970] = 140
+
+    pages, _ = replay_consumable_pages(frame, [frame, frame, shifted, shifted, shifted])
+
+    assert [offset for offset, _ in pages] == [0, 234]
+
+
 @pytest.mark.parametrize("appearing", [False, True])
 def test_changed_visible_item_does_not_confirm_a_boundary(appearing):
     image = cv2.imread(str(FIXTURES / "depot_consume_expiring_20261018.jpg"))
@@ -354,7 +674,7 @@ def test_changed_visible_item_does_not_confirm_a_boundary(appearing):
     missing_item[168:375, 75:300] = 255
     before, after = (missing_item, frame) if appearing else (frame, missing_item)
 
-    assert not module.depotREC._same_depot_view(before, after)
+    assert module.depotREC._depot_motion(before, after, -1) is None
 
 
 def test_zero_scope_follows_installed_category_models_and_excludes_cloud_items(
