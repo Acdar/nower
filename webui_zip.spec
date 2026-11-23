@@ -212,7 +212,9 @@ coll = COLLECT(
     manager_a.datas,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    # Keep Conda OpenSSL DLLs uncompressed because they are verified in place
+    # instead of replaced after COLLECT.
+    upx_exclude=["libcrypto-3-x64.dll", "libssl-3-x64.dll"],
     name="mower",
 )
 

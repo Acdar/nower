@@ -2,6 +2,9 @@
 
 import argparse
 import hashlib
+import json
+import ssl
+import subprocess
 import sys
 import sysconfig
 import tempfile
@@ -12,6 +15,51 @@ from urllib.request import urlopen
 from check_pe_arch import EXPECTED_MACHINE, pe_machine
 
 VERSION = "3.5.9"
+MIN_VERSION_INFO = (3, 5, 0, 9, 0)
+CPYTHON_DLLS = ("libcrypto-3.dll", "libssl-3.dll")
+CONDA_DLLS = ("libcrypto-3-x64.dll", "libssl-3-x64.dll")
+CONDA_BUNDLE_PROBE = """import ctypes
+import json
+import os
+import sys
+import _winapi
+from pathlib import Path
+
+bundle = Path(sys.argv[1]).resolve(strict=True)
+sys.path.insert(0, str(bundle))
+with os.add_dll_directory(str(bundle)):
+    import _hashlib
+    import _ssl
+
+    for module in (_hashlib, _ssl):
+        expected = bundle / f"{module.__name__}.pyd"
+        if not module.__file__ or not expected.samefile(module.__file__):
+            raise OSError(f"{module.__name__} loaded from unexpected path: {module.__file__}")
+
+    get_handle = ctypes.windll.kernel32.GetModuleHandleW
+    get_handle.argtypes = (ctypes.c_wchar_p,)
+    get_handle.restype = ctypes.c_void_p
+    for name in ("libcrypto-3-x64.dll", "libssl-3-x64.dll"):
+        handle = get_handle(name)
+        if not handle:
+            raise OSError(f"{name} was not loaded")
+        loaded = Path(_winapi.GetModuleFileName(handle))
+        if not (bundle / name).samefile(loaded):
+            raise OSError(f"{name} loaded from unexpected path: {loaded}")
+
+    digest = _hashlib.openssl_sha256(b"abc").hexdigest()
+    if digest != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad":
+        raise ValueError(f"unexpected openssl_sha256 digest: {digest}")
+
+    print(
+        json.dumps(
+            {
+                "version": _ssl.OPENSSL_VERSION,
+                "version_info": list(_ssl.OPENSSL_VERSION_INFO),
+            }
+        )
+    )
+"""
 SOURCE_URL = (
     "https://raw.githubusercontent.com/python/cpython-bin-deps/"
     "ddb46a415b4995440723183e644f8d2c346567a2/amd64/"
@@ -84,12 +132,130 @@ def same_bytes(path, data):
     return path.is_file() and path.read_bytes() == data
 
 
-def install_venv(root, files):
+def is_conda_base(base_prefix):
+    conda_ready = all(
+        (base_prefix / "Library" / "bin" / name).is_file() for name in CONDA_DLLS
+    )
+    cpython_ready = all(
+        (base_prefix / "DLLs" / name).is_file() for name in CPYTHON_DLLS
+    )
+    return conda_ready and not cpython_ready
+
+
+def validate_venv(root):
     if sys.prefix == sys.base_prefix or root != Path(sys.prefix).resolve():
         raise ValueError("Run this script with the selected venv's Scripts/python.exe")
     site = checked_path(root / "Lib" / "site-packages")
     if not (root / "pyvenv.cfg").is_file() or not site.is_dir():
         raise ValueError(f"Not a Windows venv: {root}")
+    return site
+
+
+def verify_conda_venv(root):
+    validate_venv(root)
+    if ssl.OPENSSL_VERSION_INFO < MIN_VERSION_INFO:
+        raise ValueError(
+            f"Conda OpenSSL is too old: {ssl.OPENSSL_VERSION} "
+            f'(expected >= {VERSION}). Run `conda install "openssl>={VERSION}"` '
+            "in this environment, or use official CPython 3.12."
+        )
+    return ssl.OPENSSL_VERSION
+
+
+def probe_conda_bundle(internal):
+    try:
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-S",
+                "-X",
+                "utf8",
+                "-c",
+                CONDA_BUNDLE_PROBE,
+                str(internal),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"Timed out verifying bundled Conda OpenSSL: {exc}") from exc
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip() or (
+            f"exit status {result.returncode}"
+        )
+        raise ValueError(f"Bundled Conda OpenSSL verification failed: {detail}")
+    try:
+        payload = json.loads(result.stdout)
+        if not isinstance(payload, dict):
+            raise TypeError("probe output must be a JSON object")
+        version = payload["version"]
+        if not isinstance(version, str) or not version:
+            raise ValueError("missing version string")
+        raw_info = payload["version_info"]
+        if not isinstance(raw_info, list):
+            raise TypeError("version_info must be a list")
+        version_info = tuple(int(part) for part in raw_info)
+    except (TypeError, ValueError, KeyError, json.JSONDecodeError) as exc:
+        raise ValueError(
+            f"Invalid Conda OpenSSL probe output: {result.stdout!r}"
+        ) from exc
+    if len(version_info) != 5:
+        raise ValueError(f"Invalid Conda OpenSSL version_info: {version_info!r}")
+    return version, version_info
+
+
+def inspect_bundle(root):
+    offline = root / "_internal.mower-openssl-pending"
+    if offline.exists():
+        raise ValueError(
+            f"An interrupted build remains in {offline}. Rebuild the bundle."
+        )
+    internal = checked_path(root / "_internal")
+    for name in ("mower.exe", "多开管理器.exe"):
+        if pe_machine(checked_path(root / name)) != EXPECTED_MACHINE["x64"]:
+            raise ValueError(f"Expected an x64 Mower bundle: {root}")
+    for marker in ("base_library.zip", "arknights_mower/__init__.py", "_ssl.pyd"):
+        if not checked_path(internal / marker).is_file():
+            raise ValueError(f"Missing PyInstaller Mower bundle file: {marker}")
+    cpython_missing = [
+        name for name in CPYTHON_DLLS if not checked_path(internal / name).is_file()
+    ]
+    if not cpython_missing:
+        return internal, "cpython"
+    conda_missing = [
+        name for name in CONDA_DLLS if not checked_path(internal / name).is_file()
+    ]
+    if not conda_missing:
+        return internal, "conda"
+    if len(conda_missing) < len(CONDA_DLLS):
+        raise ValueError(f"Missing bundled OpenSSL dependency: {conda_missing[0]}")
+    raise ValueError(f"Missing bundled OpenSSL dependency: {cpython_missing[0]}")
+
+
+def verify_conda_bundle(internal):
+    for name in CONDA_DLLS:
+        dll_path = checked_path(internal / name)
+        if pe_machine(dll_path) != EXPECTED_MACHINE["x64"]:
+            raise ValueError(f"Expected x64 OpenSSL DLL: {dll_path}")
+    if not checked_path(internal / "_hashlib.pyd").is_file():
+        raise ValueError("Missing PyInstaller Mower bundle file: _hashlib.pyd")
+    version, version_info = probe_conda_bundle(internal)
+    if version_info < MIN_VERSION_INFO:
+        raise ValueError(
+            f"Bundled Conda OpenSSL is too old: {version} "
+            f'(expected >= {VERSION}). Run `conda install "openssl>={VERSION}"` '
+            "in this environment and rebuild, or use official CPython 3.12."
+        )
+    return version
+
+
+def install_venv(root, files):
+    site = validate_venv(root)
     private = checked_path(site / PRIVATE_DIR)
     hook = checked_path(site / HOOK)
     contents = {**files, "bootstrap.py": BOOTSTRAP}
@@ -114,24 +280,10 @@ def install_venv(root, files):
             staged_hook.replace(hook)
 
 
-def install_bundle(root, files):
+def install_cpython_bundle(root, internal, files):
     offline = root / "_internal.mower-openssl-pending"
-    if offline.exists():
-        raise ValueError(
-            f"An interrupted build remains in {offline}. Rebuild the bundle."
-        )
-    internal = checked_path(root / "_internal")
-    for name in ("mower.exe", "多开管理器.exe"):
-        if pe_machine(checked_path(root / name)) != EXPECTED_MACHINE["x64"]:
-            raise ValueError(f"Expected an x64 Mower bundle: {root}")
-    for marker in ("base_library.zip", "arknights_mower/__init__.py", "_ssl.pyd"):
-        if not checked_path(internal / marker).is_file():
-            raise ValueError(f"Missing PyInstaller Mower bundle file: {marker}")
     contents = dict(files)
     contents["OpenSSL-LICENSE.txt"] = contents.pop("LICENSE.txt")
-    for name in ("libcrypto-3.dll", "libssl-3.dll"):
-        if not checked_path(internal / name).is_file():
-            raise ValueError(f"Missing bundled OpenSSL dependency: {name}")
     changes = {
         name: data
         for name, data in contents.items()
@@ -167,6 +319,16 @@ def install_bundle(root, files):
         offline.rename(internal)
 
 
+def install_bundle(root, files=None):
+    internal, layout = inspect_bundle(root)
+    if layout == "conda":
+        return verify_conda_bundle(internal)
+    if files is None:
+        raise ValueError("Missing verified OpenSSL source files")
+    install_cpython_bundle(root, internal, files)
+    return VERSION
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
@@ -194,15 +356,27 @@ def main():
     ):
         parser.exit(1, "Expected Windows x64 CPython 3.12.\n")
     try:
-        files = verified_source(args.source)
         root = (args.venv or args.bundle).resolve(strict=True)
         if args.venv:
-            install_venv(root, files)
+            if is_conda_base(Path(sys.base_prefix).resolve()):
+                version = verify_conda_venv(root)
+                status = f"Mower OpenSSL ({version}, Conda) ready in {root}"
+            else:
+                files = verified_source(args.source)
+                install_venv(root, files)
+                status = f"Mower OpenSSL {VERSION} ready in {root}"
         else:
-            install_bundle(root, files)
+            internal, layout = inspect_bundle(root)
+            if layout == "conda":
+                version = verify_conda_bundle(internal)
+                status = f"Mower OpenSSL ({version}, Conda) ready in {root}"
+            else:
+                files = verified_source(args.source)
+                install_cpython_bundle(root, internal, files)
+                status = f"Mower OpenSSL {VERSION} ready in {root}"
     except (ValueError, OSError, HTTPException) as exc:
         parser.exit(1, f"OpenSSL installation failed: {exc}\n")
-    print(f"Mower OpenSSL {VERSION} ready in {root}")
+    print(status)
 
 
 if __name__ == "__main__":
