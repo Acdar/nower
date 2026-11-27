@@ -27,6 +27,7 @@ import { useLogBackgroundStore } from '@/stores/logBackground'
 import { useGuiStore } from '@/stores/gui'
 import { logViewMenuKey } from '@/stores/logWorkspace'
 import { windowMinimizedKey } from '@/window-shell/context.js'
+import { bootRevealed, holdBoot } from '@/boot/bootScreen'
 
 const { descriptor } = parse(readFileSync(new URL('./Log.vue', import.meta.url), 'utf8'))
 const script = compileScript(descriptor, { id: 'task-dialog-loading-test' })
@@ -106,6 +107,10 @@ vi.mock('naive-ui', () => ({
   useMessage: () => ({ error: state.error, success: vi.fn() })
 }))
 vi.mock('@/stores/mower', () => ({ useMowerStore: () => state.mower }))
+vi.mock('@/boot/bootScreen', async () => {
+  const { ref } = await vi.importActual('vue')
+  return { bootRevealed: ref(true), holdBoot: vi.fn(() => vi.fn()) }
+})
 vi.mock('@/stores/plan', () => ({ usePlanStore: () => state.plan }))
 vi.mock('@/stores/config', () => ({ useConfigStore: () => state.config }))
 vi.mock('@/components/TaskDialog.vue', () => ({
@@ -220,7 +225,8 @@ describe('log page', () => {
     onMounted.mock.lastCall[0]()
     expect(state.mower.start_task_polling).toHaveBeenCalledOnce()
     expect(state.mower.get_tasks).not.toHaveBeenCalled()
-    expect(vi.getTimerCount()).toBe(1)
+    // 运行状态的轮询，以及运行状态和日志历史都未读到时加载中的等待上限。
+    expect(vi.getTimerCount()).toBe(2)
 
     component.start()
     expect(state.mower.clear_legacy_logs).toHaveBeenCalledOnce()
@@ -229,6 +235,154 @@ describe('log page', () => {
     expect(state.mower.stop_task_polling).toHaveBeenCalledOnce()
     expect(vi.getTimerCount()).toBe(0)
     await nextTick()
+  })
+
+  it('switches to the not-started layout only after status and log history load with nothing to show', () => {
+    Object.assign(state.mower.refs, { status_ready: ref(false), log_history_ready: ref(false) })
+    const { refs } = state.mower
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    expect(component.log_idle.value).toBe(false)
+    refs.status_ready.value = true
+    expect(component.log_idle.value).toBe(false)
+    refs.log_history_ready.value = true
+    expect(component.log_idle.value).toBe(true)
+
+    refs.log_lines.value = [{ id: 1, text: '开始运行' }]
+    expect(component.log_idle.value).toBe(false)
+    refs.log_lines.value = []
+    component.sc_blob.value = 'blob:frame'
+    expect(component.log_idle.value).toBe(false)
+    component.sc_blob.value = ''
+    refs.waiting.value = true
+    expect(component.log_idle.value).toBe(false)
+    refs.waiting.value = false
+    refs.running.value = true
+    expect(component.log_idle.value).toBe(false)
+    refs.running.value = false
+    expect(component.log_idle.value).toBe(true)
+  })
+
+  it('closes the narrow-screen view options when the page becomes not started', async () => {
+    Object.assign(state.mower.refs, { status_ready: ref(true), log_history_ready: ref(true) })
+    state.mower.refs.log_lines.value = [{ id: 1, text: '开始运行' }]
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    component.show_view_controls.value = true
+    expect(component.log_idle.value).toBe(false)
+
+    state.mower.refs.log_lines.value = []
+    await nextTick()
+    expect(component.log_idle.value).toBe(true)
+    expect(component.show_view_controls.value).toBe(false)
+  })
+
+  it('stays loading until status and log history arrive and shows the background once its image is ready', () => {
+    Object.assign(state.mower.refs, { status_ready: ref(false), log_history_ready: ref(false) })
+    const { refs } = state.mower
+    const background = useLogBackgroundStore()
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    expect(component.log_pending.value).toBe(true)
+    expect(component.bg_shown.value).toBe(false)
+    expect(component.bg_entering.value).toBe(true)
+
+    refs.status_ready.value = true
+    expect(component.log_pending.value).toBe(true)
+    refs.log_history_ready.value = true
+    expect(component.log_pending.value).toBe(false)
+    expect(component.log_idle.value).toBe(true)
+    expect(component.bg_shown.value).toBe(false)
+
+    background.readyUrl = background.url
+    expect(component.bg_shown.value).toBe(true)
+    component.finish_bg_entry({ animationName: 'reveal-log-rail-x1' })
+    expect(component.bg_entering.value).toBe(true)
+    component.finish_bg_entry({ animationName: 'log-bg-enter-x1' })
+    expect(component.bg_entering.value).toBe(false)
+  })
+
+  it('keeps the startup screen until the log and background are ready and shows the background after it fades', async () => {
+    const release = vi.fn()
+    bootRevealed.value = false
+    holdBoot.mockClear().mockReturnValueOnce(release)
+    try {
+      Object.assign(state.mower.refs, { status_ready: ref(false), log_history_ready: ref(false) })
+      const { refs } = state.mower
+      const background = useLogBackgroundStore()
+      const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+      expect(holdBoot).toHaveBeenCalledWith('log')
+
+      refs.status_ready.value = true
+      refs.log_history_ready.value = true
+      await nextTick()
+      expect(release).not.toHaveBeenCalled()
+
+      background.readyUrl = background.url
+      await nextTick()
+      expect(release).toHaveBeenCalledTimes(1)
+      // 启动画面淡出前背景保持隐藏，淡出后才开始入场。
+      expect(component.bg_shown.value).toBe(false)
+      bootRevealed.value = true
+      expect(component.bg_shown.value).toBe(true)
+      expect(component.bg_entering.value).toBe(true)
+      onUnmounted.mock.lastCall[0]()
+      expect(release).toHaveBeenCalledTimes(1)
+    } finally {
+      bootRevealed.value = true
+    }
+  })
+
+  it('does not hold the startup screen once it has faded', () => {
+    holdBoot.mockClear()
+    scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    expect(holdBoot).not.toHaveBeenCalled()
+  })
+
+  it('ends loading as soon as content arrives and does not return to it when the content clears', () => {
+    Object.assign(state.mower.refs, { status_ready: ref(false), log_history_ready: ref(false) })
+    const { refs } = state.mower
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    refs.log_lines.value = [{ id: 1, text: '开始运行' }]
+    expect(component.log_pending.value).toBe(false)
+    refs.log_lines.value = []
+    expect(component.log_pending.value).toBe(false)
+    expect(component.log_idle.value).toBe(false)
+  })
+
+  it('stops waiting after the loading limit and shows the regular layout', () => {
+    state.client.get.mockResolvedValue({ data: {} })
+    Object.assign(state.mower.refs, { status_ready: ref(false), log_history_ready: ref(false) })
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    onMounted.mock.lastCall[0]()
+    vi.advanceTimersByTime(2999)
+    expect(component.log_pending.value).toBe(true)
+    vi.advanceTimersByTime(1)
+    expect(component.log_pending.value).toBe(false)
+    expect(component.log_idle.value).toBe(false)
+    onUnmounted.mock.lastCall[0]()
+  })
+
+  it('shows the buttons in place when loading ends and slides them only between later layouts', async () => {
+    Object.assign(state.mower.refs, { status_ready: ref(true), log_history_ready: ref(false) })
+    const { refs } = state.mower
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    const element = { animate: vi.fn(), getBoundingClientRect: vi.fn() }
+    component.action_group.value = element
+    refs.log_history_ready.value = true
+    await nextTick()
+    await nextTick()
+    expect(component.log_idle.value).toBe(true)
+    expect(element.getBoundingClientRect).not.toHaveBeenCalled()
+    expect(element.animate).not.toHaveBeenCalled()
+
+    element.getBoundingClientRect
+      .mockReturnValueOnce({ left: 300, top: 360, width: 240, height: 40 })
+      .mockReturnValueOnce({ left: 0, top: 620, width: 240, height: 40 })
+    refs.log_lines.value = [{ id: 1, text: '开始运行' }]
+    await nextTick()
+    await nextTick()
+    expect(element.animate).toHaveBeenCalledWith(
+      [{ transform: 'translate(300px, -260px)' }, { transform: 'none' }],
+      expect.objectContaining({ duration: 560 })
+    )
   })
 
   async function mountWithStore({ hidden = false } = {}) {
@@ -439,6 +593,26 @@ describe('log page', () => {
     }
   )
 
+  it('releases the stop button after a failed request and accepts a subsequent confirmation', async () => {
+    const { refs } = state.mower
+    refs.running.value = true
+    const stopped = Promise.withResolvers()
+    state.client.get.mockReturnValueOnce(stopped.promise).mockResolvedValueOnce({ data: true })
+    const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
+    const pending = component.stop()
+    expect(refs.waiting.value).toBe(true)
+    component.stop()
+    expect(callsTo('/stop')).toHaveLength(1)
+    stopped.reject(new Error('offline'))
+    await pending
+    expect(refs.waiting.value).toBe(false)
+    expect(refs.running.value).toBe(true)
+    expect(state.error).toHaveBeenCalledOnce()
+    await component.stop()
+    expect(refs.running.value).toBe(false)
+    expect(refs.waiting.value).toBe(false)
+  })
+
   it('preserves manual Start and Stop after returning from a hidden page', async () => {
     let status = 'stopped'
     state.client.get.mockImplementation(async (url) => {
@@ -642,6 +816,23 @@ describe('log page', () => {
     background.customUrl = ''
     await nextTick()
     expect(layer.props.style.backgroundImage).toBe("url('/bg_light.webp')")
+  })
+
+  it('keeps the run actions in the toolbar on the not-started page', async () => {
+    Object.assign(state.mower.refs, { status_ready: ref(true), log_history_ready: ref(true) })
+    const { find } = mountWorkspace()
+    const page = find((target) => target.props.class?.split(' ').includes('home-container'))
+    const classes = () => page.props.class.split(' ')
+    const toolbar = find((target) => target.props.class === 'log-toolbar')
+    const actions = find((target) => target.props.class?.split(' ').includes('action-container'))
+    // 未开始时只由样式把按钮排到底部中央，按钮仍在工具栏里，开始运行后平移回原位。
+    expect(classes()).toContain('home-container--idle')
+    expect(actions.parent).toBe(toolbar)
+
+    state.mower.refs.log_lines.value = [{ id: 1, text: '开始运行' }]
+    await nextTick()
+    expect(classes()).not.toContain('home-container--idle')
+    expect(actions.parent).toBe(toolbar)
   })
 
   it('keeps an empty queue compact without mounting task preparation or editors', () => {
@@ -947,6 +1138,82 @@ describe('log page', () => {
         .map(text)
     ).toEqual(['宿舍2', '发电站 B303'])
   })
+
+  it.each(['portraits', 'names'])(
+    'shows product and order switches on their own detail lines in %s mode',
+    (mode) => {
+      useGuiStore().taskQueueDisplay = mode
+      const time = '2026-11-07T13:26:26'
+      const type = { _value_: 'switch_product', display_value: '切换产物/订单' }
+      state.plan.refs.plan.value.room_3_3 = { name: '制造站', product: 'gold' }
+      state.mower.refs.task_list.value = [
+        {
+          time,
+          type,
+          plan: {},
+          meta_data: 'room_3_2,exp3',
+          presentation: {
+            title: '切换产物/订单',
+            product_switch: {
+              room: 'room_3_2',
+              label: '制造站 B302',
+              previous: 'gold',
+              target: 'exp3'
+            }
+          }
+        },
+        { time, type, plan: {}, meta_data: 'room_3_3,exp3' },
+        {
+          time,
+          type,
+          plan: {},
+          meta_data: 'room_2_1,orundum',
+          presentation: {
+            title: '切换产物/订单',
+            product_switch: {
+              room: 'room_2_1',
+              label: '贸易站 B201',
+              previous: 'lmd',
+              target: 'orundum'
+            }
+          }
+        }
+      ]
+      const { all, find } = mountWorkspace()
+      const queue = find((entry) => entry.props.class === 'task-table-scroll')
+      const rows = all(queue)
+        .filter((entry) => entry.tag === 'tr')
+        .slice(1)
+      const text = (entry) =>
+        all(entry)
+          .filter((node) => node.tag !== '#comment')
+          .map((node) => node.text)
+          .join(' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+      expect(rows.map(text)).toEqual([
+        '13:26:26 切换产物 制造站 B302 赤金 → 中级作战记录',
+        '13:26:26 切换产物 制造站 B303 当前未知 → 中级作战记录',
+        '13:26:26 切换订单 贸易站 B201 龙门商法 → 开采协力'
+      ])
+      expect(
+        all(queue)
+          .filter((entry) => entry.props.class === 'task-heading')
+          .map(text)
+      ).toEqual(['切换产物', '切换产物', '切换订单'])
+      expect(
+        all(queue)
+          .filter((entry) => entry.tag === 'img')
+          .map((entry) => entry.props.src)
+      ).toEqual([
+        '/product/gold.png',
+        '/product/exp3.png',
+        '/product/exp3.png',
+        '/product/lmd.png',
+        '/product/orundum.png'
+      ])
+    }
+  )
 
   it('shows full dates from non-today times on desktop hover or touch', async () => {
     vi.setSystemTime(new Date(2026, 10, 6, 20))
@@ -1667,7 +1934,7 @@ describe('log page', () => {
       component.stop()
       expect(component.waiting.value).toBe(true)
       await nextTick()
-      expect(state.client.get).toHaveBeenCalledWith('/stop')
+      expect(state.client.get).toHaveBeenCalledWith('/stop', { timeout: 30000 })
       expect(component.running.value).toBe(true)
       expect(component.waiting.value).toBe(false)
 

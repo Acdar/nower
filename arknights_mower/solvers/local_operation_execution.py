@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+from arknights_mower.solvers.event_rerun import run_event_rerun
 from arknights_mower.solvers.local_operation import (
     build_sanity_projection,
     compute_next_threshold_time,
@@ -20,6 +21,7 @@ from arknights_mower.utils.device.adb_client.server import SharedADBError
 from arknights_mower.utils.device.recovery import DeviceRecoveryError
 from arknights_mower.utils.email import send_message
 from arknights_mower.utils.log import logger
+from arknights_mower.utils.scene_recovery import SceneRecoveryExhausted
 from arknights_mower.utils.scheduler_task import scheduling
 
 
@@ -65,6 +67,37 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
         else:
             observe_activity(scheduler, "stage-plan", "mower", "running")
             activity_started = True
+
+            def deadline():
+                if manual:
+                    return manual_task_deadline(scheduler)
+                return fixed_deadline if one_time else scheduler.tasks[0].time
+
+            fixed_deadline = datetime.now() + timedelta(days=1)
+            try:
+                rerun_played = run_event_rerun(scheduler, deadline)
+            except SceneRecoveryExhausted:
+                logger.warning("复刻SS活动的场景恢复次数已用完，结束本轮刷理智")
+                finish_running_observations(
+                    scheduler,
+                    "mower",
+                    key="stage-plan",
+                    outcome="stopped",
+                    reason="interrupted",
+                )
+                return
+            if rerun_played is not None and (
+                config.maintenance_recheck.is_set()
+                or (deadline() - datetime.now()) < timedelta(minutes=5)
+            ):
+                finish_running_observations(
+                    scheduler,
+                    "mower",
+                    key="stage-plan",
+                    outcome="checked",
+                    reason="plan_checked",
+                )
+                return False if manual else None
             stages, _ = scheduler.mower_stage_plan()
             logger.debug(
                 f"local operation plan: {stages}",
@@ -76,13 +109,7 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
                     "、".join(stages),
                     extra={"log_group": "local-operation"},
                 )
-            next_task_time = (
-                datetime.now() + timedelta(days=1)
-                if one_time
-                else manual_task_deadline(scheduler)
-                if manual
-                else scheduler.tasks[0].time
-            )
+            next_task_time = deadline()
             logger.debug(
                 "local operation scheduling window | next_task_time=%s | one_time=%s",
                 next_task_time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -90,7 +117,7 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
                 extra={"log_group": "local-operation"},
             )
 
-            executed_any = False
+            executed_any = bool(rerun_played)
             inventory_unconfirmed = False
             skipped_stages = set()
             threshold_control_failed = False

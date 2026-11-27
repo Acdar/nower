@@ -1,5 +1,7 @@
 import { defaultSettingsFavorites, validSettingsFavorites } from '../src/task-workflow/model'
 import axios, { AxiosError } from 'axios'
+import { items as materialCatalog } from '../../arknights_mower/data/skill_data.json'
+import workshopFormula from '../../arknights_mower/data/workshop_formula.json'
 import screenshot from './screenshot.svg?raw'
 import { DEFAULT_SKLAND_PREFERENCES } from '../src/stores/sklandPreferences.js'
 import { DEFAULT_BASELINE_CONFIG, DEFAULT_VIEW_PREFS } from '../src/utils/depot_inventory.js'
@@ -15,6 +17,9 @@ import {
 } from '@zip.js/zip.js'
 
 const clone = (value) => JSON.parse(JSON.stringify(value))
+const materialRarities = new Map(
+  Object.values(materialCatalog).map(({ name, rarity }) => [name, rarity])
+)
 const previewGroups = [
   ['连接与运行', 'device', '设备与游戏连接', '示例设备身份、路径、截图与触控方式'],
   ['连接与运行', 'runtime', '运行参数', '示例性能与自动启动设置'],
@@ -41,12 +46,37 @@ function previewFieldGroup(key) {
   if (key.startsWith('automatic_rescue')) return 'rescue_plan'
   if (['start_automatically', 'performance_mode', 'screenshot_interval'].includes(key))
     return 'runtime'
-  if (key.startsWith('maa_rg_') || ['maa_long_task_type', 'sss', 'copilot'].includes(key))
+  if (
+    key.startsWith('maa_rg_') ||
+    ['maa_long_task_type', 'sss', 'copilot', 'paradox'].includes(key)
+  )
     return 'long'
   if (key.startsWith('maa_')) return 'maa'
   if (['check_mail_enable', 'event_sign_in_enable', 'report_enable', 'skland_enable'].includes(key))
     return 'daily'
   return 'other_settings'
+}
+
+const copilotLibraries = {
+  copilot: [
+    { id: 'c'.repeat(64), stage_name: 'OS-EX-6', title: '雪山降临 · 双核低配' },
+    {
+      id: 'd'.repeat(64),
+      stage_name: 'OS-EX-8',
+      title: '以人的名 · 自动编队',
+      roster_check: {
+        status: 'shortfall',
+        can_borrow: true,
+        gaps: [
+          { slot: '塔露拉', candidates: [{ name: '塔露拉', reasons: ['精二30级，要求精二60级'] }] }
+        ]
+      }
+    }
+  ],
+  paradox: [
+    { id: 'e'.repeat(64), stage_name: 'mem_angel_1', title: '能天使 · 悖论模拟' },
+    { id: 'f'.repeat(64), stage_name: 'mem_chen_1', title: '陈 · 悖论模拟' }
+  ]
 }
 
 export function createPreviewConfiguration(config, theme = 'light') {
@@ -71,6 +101,15 @@ export function createPreviewConfiguration(config, theme = 'light') {
     maa_long_task_extra_windows: [],
     maa_rg_sleep_min: '0:00',
     maa_rg_sleep_max: '0:00',
+    copilot: {
+      ...config.copilot,
+      scripts: [false, false, true].map((is_raid, index) => ({
+        id: copilotLibraries.copilot[Math.min(index, 1)].id,
+        is_raid,
+        nav_name_override: ''
+      }))
+    },
+    paradox: { ...config.paradox, scripts: copilotLibraries.paradox.map(({ id }) => ({ id })) },
     start_automatically: false,
     waiting_scene: {
       CONNECTING: [1, 10],
@@ -759,6 +798,17 @@ function unavailableDevicePreview() {
 }
 
 export function createPreviewAdapter(data, requests = []) {
+  const rerunStatus = {
+    event: {
+      key: 'act46sre:1795291200',
+      name: '雪山降临1101 · 复刻',
+      stages: Array.from({ length: 10 }, (_, i) => ({ code: `OS-${i + 1}` }))
+    },
+    progress: { 'OS-1': 'completed', 'OS-3': 'attempted', 'OS-7': 'failed', 'OS-8': 'failed' },
+    failure_reasons: { 'OS-7': '未能在地图上找到目标关卡', 'OS-8': '代理作战未通过关卡' },
+    retryable_failures: ['OS-7'],
+    stage_seconds: 240
+  }
   const previousMonthEnd = previewSklandDate(`${data.skland.today.slice(0, 7)}-01`, -1)
   const previousMonth = previousMonthEnd.slice(0, 7)
   const previousSklandRewards = {
@@ -829,6 +879,30 @@ export function createPreviewAdapter(data, requests = []) {
       data: { ok: false, message, code: status === 409 ? 'configuration_changed' : code },
       config
     })
+  }
+  const copilotProgress = new Map()
+  function currentQueue(kind) {
+    const { scripts = [], run_id = '' } = data.config[kind] || {}
+    const key = JSON.stringify([kind, run_id, scripts])
+    const profileKey = activeId + ':' + kind
+    let queue = copilotProgress.get(profileKey)
+    if (queue?.queue_key !== key) {
+      queue = {
+        queue_key: key,
+        run_id,
+        scripts: clone(scripts),
+        items: scripts.map(() => 'pending')
+      }
+      copilotProgress.set(profileKey, queue)
+    }
+    queue.completed =
+      queue.items.length > 0 && queue.items.every((status) => status === 'completed')
+    return queue
+  }
+  for (const kind of ['copilot', 'paradox']) {
+    const queue = currentQueue(kind)
+    if (queue.items.length && queue.scripts[0].id === copilotLibraries[kind][0].id)
+      queue.items[0] = 'completed'
   }
   function selection(config, selected) {
     if (
@@ -977,6 +1051,54 @@ export function createPreviewAdapter(data, requests = []) {
         config
       }
     }
+    const queueKind = requestUrl.searchParams.get('kind') || config.params?.kind
+    if (
+      path === '/maa-long-task-status' &&
+      ['copilot', 'paradox'].includes(queueKind) &&
+      ['GET', 'PATCH'].includes(method)
+    ) {
+      const queue = currentQueue(queueKind)
+      if (method === 'PATCH') {
+        if (
+          !Number.isInteger(body?.index) ||
+          body.index < 0 ||
+          body.index >= queue.items.length ||
+          typeof body.completed !== 'boolean'
+        )
+          fail(config, '作业状态无效')
+        if (queue.queue_key !== body.queue_key || queue.items[body.index] !== body.expected)
+          fail(config, '作业状态已变更，请刷新后重试', 409)
+        queue.items[body.index] = body.completed ? 'completed' : 'pending'
+      }
+      return {
+        status: 200,
+        statusText: 'OK',
+        data: clone(currentQueue(queueKind)),
+        headers: {},
+        config
+      }
+    }
+    if (path === '/stage/event-rerun') {
+      if (method === 'PATCH') {
+        if (
+          body?.event_key !== rerunStatus.event.key ||
+          !rerunStatus.event.stages.some(({ code }) => code === body.stage) ||
+          typeof body.completed !== 'boolean'
+        )
+          fail(config, '关卡状态无效')
+        if ((rerunStatus.progress[body.stage] || 'pending') !== body.expected)
+          fail(config, '关卡状态已变更，请刷新后重试', 409)
+        delete rerunStatus.failure_reasons[body.stage]
+        rerunStatus.retryable_failures = rerunStatus.retryable_failures.filter(
+          (stage) => stage !== body.stage
+        )
+        if (body.completed) rerunStatus.progress[body.stage] = 'completed'
+        else delete rerunStatus.progress[body.stage]
+      }
+      if (method === 'GET' || method === 'PATCH') {
+        return { status: 200, statusText: 'OK', data: clone(rerunStatus), headers: {}, config }
+      }
+    }
     const reads = {
       '/conf': () => clone(data.config),
       '/basement-skill/operators': () => ({
@@ -988,7 +1110,24 @@ export function createPreviewAdapter(data, requests = []) {
       '/network/settings': () => ({ ok: true, ...networkSettings }),
       '/config-profiles': profileList,
       '/shop': () => ['龙门币', '招聘许可', '赤金'],
-      '/item': () => ['龙门币', '赤金', '源岩'],
+      '/item': () => {
+        const kind = config.params?.kind ?? requestUrl.searchParams.get('kind')
+        if (kind === 'deer-fodder') {
+          return Object.entries(workshopFormula)
+            .filter(
+              ([, { tab, apCost }]) =>
+                tab === '基建材料' ||
+                tab === '技巧概要' ||
+                (tab === '精英材料' && [1, 2].includes(apCost))
+            )
+            .map(([name]) => name)
+        }
+        if (kind !== 'workshop-materials') return ['龙门币', '赤金', '源岩']
+        return Object.entries(workshopFormula).map(([name, { tab, output_name }]) => ({
+          name,
+          rarity: tab === '精英材料' ? (materialRarities.get(output_name) ?? null) : null
+        }))
+      },
       '/report/getReportData': () => clone(data.baseReport.report),
       '/report/getOrundumData': () => clone(data.baseReport.orundum),
       '/report/trading_history': () => clone(data.baseReport.trading),
@@ -1018,8 +1157,8 @@ export function createPreviewAdapter(data, requests = []) {
       // 离线示例仅提供默认预设，不读取 MAA 文件或建立连接。
       '/maa-conn-preset': () => ['General'],
       '/maa-event-shop': () => ({ shops: [] }),
-      '/maa-paradox': () => ({ scripts: [] }),
-      '/maa-copilot': () => ({ scripts: [] }),
+      '/maa-paradox': () => ({ scripts: clone(copilotLibraries.paradox) }),
+      '/maa-copilot': () => ({ scripts: clone(copilotLibraries.copilot) }),
       '/sss-copilot': () => ({
         scripts: [
           {
@@ -1062,19 +1201,22 @@ export function createPreviewAdapter(data, requests = []) {
         game_day: new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Dubai' }),
         source: data.status === 'running' ? 'live' : 'saved',
         activities: clone(data.activities),
-        records: {
-          skland: 'pending',
-          mail: 'done',
-          event_sign_in: 'pending',
-          report: 'done',
-          visit_friend: 'attempted',
-          maa_credit_fight: 'pending',
-          maa_recruit: 'done',
-          maa_orundum: 'done',
-          maa_mining: 'pending',
-          maa_specialaccess: 'pending',
-          maa_signinevent: 'pending'
-        }
+        records:
+          data.status === 'stopped'
+            ? {}
+            : {
+                skland: 'pending',
+                mail: 'done',
+                event_sign_in: 'pending',
+                report: 'done',
+                visit_friend: 'attempted',
+                maa_credit_fight: 'pending',
+                maa_recruit: 'done',
+                maa_orundum: 'done',
+                maa_mining: 'pending',
+                maa_specialaccess: 'pending',
+                maa_signinevent: 'pending'
+              }
       }),
       '/software-update/info': () => ({
         ok: true,
@@ -1168,7 +1310,8 @@ export function createPreviewAdapter(data, requests = []) {
           truncated: false
         }
       },
-      '/screenshot/latest': () => new Blob([screenshot], { type: 'image/svg+xml' })
+      '/screenshot/latest': () =>
+        data.status === 'stopped' ? new Blob([]) : new Blob([screenshot], { type: 'image/svg+xml' })
     }
     if (path.startsWith('/config-profiles') && method !== 'GET' && data.status === 'running')
       fail(config, '请先停止 Mower 后操作示例配置', 423)
@@ -1378,7 +1521,7 @@ export function createPreviewAdapter(data, requests = []) {
   }
 }
 
-export function previewWebSocket(logs) {
+export function previewWebSocket(logs, latency = 0) {
   const entries = Array.isArray(logs) ? logs : []
   const textOf = (entry) =>
     typeof entry === 'string' ? entry : [entry.t, entry.level, entry.msg].filter(Boolean).join(' ')
@@ -1407,7 +1550,7 @@ export function previewWebSocket(logs) {
           this.dispatchEvent(message)
           this.onmessage?.(message)
         }
-      }, 10)
+      }, 10 + latency)
     }
     send() {}
     close() {
@@ -1420,11 +1563,24 @@ export function previewWebSocket(logs) {
   }
 }
 
-export function installPreviewBackend(config, target = window) {
+// latency 让每个接口和日志连接都晚这么多毫秒才响应，用来查看启动各阶段的样子。
+export function installPreviewBackend(config, target = window, { latency = 0, idle = false } = {}) {
   const data = createPreviewData(config)
+  // 未开始示例：已停止，没有日志、截图、任务列表和今日任务记录，用来查看未开始的运行日志页。
+  if (idle) {
+    data.status = 'stopped'
+    data.logs.length = 0
+  }
   const requests = []
-  axios.defaults.adapter = createPreviewAdapter(data, requests)
-  target.WebSocket = previewWebSocket(data.logs)
+  const adapter = createPreviewAdapter(data, requests)
+  axios.defaults.adapter =
+    latency > 0
+      ? async (request) => {
+          await new Promise((resolve) => setTimeout(resolve, latency))
+          return adapter(request)
+        }
+      : adapter
+  target.WebSocket = previewWebSocket(data.logs, latency)
   target.fetch = async () => {
     throw new Error('离线预览已停用网络请求')
   }

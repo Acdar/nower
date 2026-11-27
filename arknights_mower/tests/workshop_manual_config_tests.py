@@ -1,6 +1,7 @@
 """The editable manual table survives scans, takeovers and concurrent saves."""
 
 import json
+from threading import Event
 from unittest.mock import MagicMock
 
 import pytest
@@ -89,6 +90,102 @@ def test_edit_when_idle_updates_runtime_and_cannot_be_replaced_by_old_tab(next_s
     assert config.conf.workshop_manual_backup == [manual_setting()]
     assert config.conf.workshop_settings == [manual_setting()]
     assert config.conf.drone_interval == 9
+
+
+@pytest.mark.parametrize(("rarity", "cost"), [(2, 1), (3, 2), (4, 4), (5, 8)])
+def test_saved_material_tier_admits_recipes_from_refreshed_resources(
+    next_skill, monkeypatch, rarity, cost
+):
+    from types import SimpleNamespace
+
+    from arknights_mower import data
+    from arknights_mower.utils import crash_recovery, scheduler_task
+    from arknights_mower.utils import mastery_recommendation as rec
+    from arknights_mower.utils.workshop_fodder import deer_manual_t4
+    from arknights_mower.utils.workshop_recipes import scope_workshop_items
+
+    formulas = {"碳素": data.workshop_formula["碳素"]}
+    catalog = {}
+    monkeypatch.setattr(data, "workshop_formula", formulas)
+    monkeypatch.setattr(rec, "get_skill_data", lambda: {"items": catalog})
+    config.conf.enable_crafting = False
+    operator = "九色鹿" if rarity == 4 else "能天使"
+    req = payload()
+    selected = {
+        "item_names": ["碳素"],
+        "material_rarities": [rarity],
+        "children_lower_limit": 0,
+        "self_upper_limit": 3,
+    }
+    duplicate = {
+        "item_names": ["碳素"],
+        "children_lower_limit": 50,
+        "self_upper_limit": 0,
+    }
+    req["workshop_manual_settings"] = [
+        {"operator": operator, "items": [selected, duplicate]}
+    ]
+    response = state.save_user_config(req)
+    assert response["workshop_manual_settings"][0]["items"] == [selected, duplicate]
+
+    monkeypatch.setattr(
+        config, "conf", config.Conf.model_validate_json(config.conf.model_dump_json())
+    )
+    inventory = {"碳素": 3, "碳": 10, "新配方成品": 0, "新增材料原料": 200}
+    monkeypatch.setattr(scheduler_task, "get_inventory_counts", lambda: inventory)
+    op_data = SimpleNamespace(operators={operator: SimpleNamespace(mood=24)})
+    tasks = []
+    scheduler_task.try_workshop_tasks(op_data, tasks)
+    assert tasks == []
+
+    formulas.update(
+        {
+            "新配方": {
+                "tab": "精英材料",
+                "apCost": cost,
+                "output_name": "新配方成品",
+                "output_count": 1,
+                "items": ["新增材料原料"],
+                "costs": {"新增材料原料": 2},
+            },
+            "其他配方": {"tab": "基建材料", "apCost": 4},
+        }
+    )
+    catalog.update(
+        material={"name": "新配方成品", "rarity": rarity},
+        unrelated={"name": "其他配方", "rarity": rarity},
+    )
+    settings = config.conf.workshop_settings[0].items
+    assert [
+        item.model_dump() for item in scope_workshop_items(operator, settings, formulas)
+    ] == [
+        {
+            "item_names": ["碳素", "新配方"],
+            "children_lower_limit": 0,
+            "self_upper_limit": 3,
+        }
+    ]
+    assert crash_recovery.workshop_inventory_names() == {
+        "碳素",
+        "碳",
+        "新配方成品",
+        "新增材料原料",
+    }
+    if rarity == 4:
+        inventory["碳素"] = 0
+        assert deer_manual_t4(inventory, {}, formulas) == [
+            {
+                "item_names": ["新配方"],
+                "children_lower_limit": 0,
+                "self_upper_limit": 1,
+            }
+        ]
+    scheduler_task.try_workshop_tasks(op_data, tasks)
+    assert [task.meta_data for task in tasks] == [operator]
+    assert state.read_user_config()["workshop_manual_settings"][0]["items"] == [
+        selected,
+        duplicate,
+    ]
 
 
 def test_version_update_policy_change_wakes_running_scheduler(next_skill):
@@ -252,6 +349,59 @@ def test_conf_read_preserves_legacy_long_task_times_for_weekly_editor(
     assert data["maa_long_task_weekly_windows"] is None
     assert (conf.maa_rg_sleep_max, conf.maa_rg_sleep_min) == (legacy_start, "11:0")
     save.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "switch", ["enable_mastery", "maa_growth_enable", "maa_rg_enable"]
+)
+def test_task_switch_wakes_only_when_enabled(next_skill, monkeypatch, switch):
+    import server
+    from arknights_mower import __main__ as mower_main
+    from arknights_mower.solvers import record
+
+    monkeypatch.setattr(mower_main, "base_scheduler", MagicMock())
+    monkeypatch.setattr(config, "wake_scheduler", Event())
+    monkeypatch.setattr(record, "workshop_inventory_changed", Event())
+    setattr(config.conf, switch, False)
+    client = server.app.test_client()
+    for enabled, wake in [(True, True), (True, False), (False, False), (False, False)]:
+        changed = getattr(config.conf, switch) != enabled
+        response = client.patch("/conf", json={switch: enabled})
+        assert response.status_code == 200
+        assert getattr(config.conf, switch) == enabled
+        assert config.wake_scheduler.is_set() is wake
+        assert record.workshop_inventory_changed.is_set() is (
+            changed and switch != "maa_rg_enable"
+        )
+        config.wake_scheduler.clear()
+        record.workshop_inventory_changed.clear()
+
+
+def test_growth_preferences_saved_with_crafting_off_do_not_wake(
+    next_skill, monkeypatch
+):
+    from arknights_mower import __main__ as mower_main
+
+    monkeypatch.setattr(mower_main, "base_scheduler", MagicMock())
+    monkeypatch.setattr(config, "wake_scheduler", Event())
+    config.conf.enable_mastery = False
+    state.save_user_config(
+        {"enable_crafting": False, "enable_mastery": True, "maa_growth_enable": True}
+    )
+    assert config.conf.enable_mastery and config.conf.maa_growth_enable
+    assert not config.conf.mastery_enabled and not config.conf.maa_growth_enabled
+    assert not config.wake_scheduler.is_set()
+
+
+def test_disabling_one_task_preserves_other_wake_requests(next_skill, monkeypatch):
+    from arknights_mower import __main__ as mower_main
+
+    monkeypatch.setattr(mower_main, "base_scheduler", MagicMock())
+    monkeypatch.setattr(config, "wake_scheduler", Event())
+    state.save_user_config({"enable_mastery": False, "maa_growth_enable": True})
+    assert config.wake_scheduler.is_set()
+    state.save_user_config({"maa_growth_enable": False})
+    assert config.wake_scheduler.is_set()
 
 
 @pytest.mark.parametrize("method", ["POST", "PATCH"])

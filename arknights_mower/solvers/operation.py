@@ -1,4 +1,6 @@
+from collections.abc import Callable
 from datetime import datetime
+from time import monotonic
 from typing import Optional
 
 import cv2
@@ -9,6 +11,7 @@ from arknights_mower.solvers.local_operation import (
     compute_next_threshold_time,
 )
 from arknights_mower.solvers.record import (
+    EVENT_RERUN_PROXY_LOCKED,
     apply_workshop_inventory,
     battle_inventory_active,
     get_inventory_counts,
@@ -32,6 +35,11 @@ from arknights_mower.utils.recognize import Scene
 
 
 class OperationSolver(SceneGraphSolver):
+    use_sanity_potion: bool | None = None
+    before_single_battle: Callable[[], bool] | None = None
+    on_single_battle_settlement: Callable[[], None] | None = None
+    on_single_battle_failure: Callable[[str], None] | None = None
+
     def run(
         self,
         stop_time: datetime | None = None,
@@ -44,7 +52,19 @@ class OperationSolver(SceneGraphSolver):
         sanity_threshold: int | None = None,
         stage_duration_seconds: int | None = None,
         inventory_limit_rules=None,
+        use_sanity_potion: bool | None = None,
+        before_single_battle: Callable[[], bool] | None = None,
+        on_single_battle_settlement: Callable[[], None] | None = None,
+        on_single_battle_failure: Callable[[str], None] | None = None,
     ):
+        self.use_sanity_potion = use_sanity_potion
+        self.before_single_battle = before_single_battle
+        self.on_single_battle_settlement = on_single_battle_settlement
+        self.on_single_battle_failure = on_single_battle_failure
+        self.single_battle_started = False
+        self.single_battle_confirmed_at = None
+        if before_single_battle is not None:
+            target_total_runs = 1
         battle_inventory_active.set()
         try:
             logger.info("Start: 代理作战")
@@ -439,6 +459,10 @@ class OperationSolver(SceneGraphSolver):
 
     def transition(self):
         if (scene := self.scene()) == Scene.OPERATOR_BEFORE:
+            if self.before_single_battle is not None and self.find("ope_agency_lock"):
+                if self.on_single_battle_failure and not self.single_battle_started:
+                    self.on_single_battle_failure(EVENT_RERUN_PROXY_LOCKED)
+                return True
             if self.recog.gray[907][1600] < 127:
                 self.tap((1776, 908))
                 return
@@ -496,9 +520,29 @@ class OperationSolver(SceneGraphSolver):
                 )
                 self.auto_repeat = False
                 self.repeat_button_attempts = 0
+            if self.before_single_battle is not None:
+                if self.single_battle_started:
+                    return True
+                if self.number(((1515, 870), (1545, 910)), 28) != 1:
+                    logger.warning("无法确认单次代理，结束 %s 的准备", self.stage_id)
+                    if self.on_single_battle_failure:
+                        self.on_single_battle_failure("未能确认代理次数为一次")
+                    return True
+                self.current_batch_repeat_count = 1
             self._mark_battle_started()
             self.tap_element("ope_start", interval=2)
         elif scene == Scene.OPERATOR_SELECT:
+            if self.before_single_battle is not None:
+                if self.single_battle_started:
+                    if monotonic() - self.single_battle_confirmed_at >= 15:
+                        logger.warning("%s 确认开战后仍停在编队界面", self.stage_id)
+                        return True
+                    self.sleep(0.5)
+                    return
+                if not self.before_single_battle():
+                    return True
+                self.single_battle_started = True
+                self.single_battle_confirmed_at = monotonic()
             self.tap((1655, 781))
         elif scene == Scene.OPERATOR_FINISH:
             if self.current_batch_started_at is None:
@@ -506,6 +550,11 @@ class OperationSolver(SceneGraphSolver):
                 logger.warning("跳过未由本批次启动的作战结算，不重复入库")
                 self.tap((310, 330))
                 return
+            if (
+                self.on_single_battle_settlement is not None
+                and self.single_battle_started
+            ):
+                self.on_single_battle_settlement()
             self._record_batch_drops()
             self._finish_batch(True)
             logger.debug(
@@ -516,6 +565,8 @@ class OperationSolver(SceneGraphSolver):
             self.tap((310, 330))
             return True
         elif scene == Scene.OPERATOR_FAILED:
+            if self.on_single_battle_failure and self.single_battle_started:
+                self.on_single_battle_failure("代理作战失败")
             self._finish_batch(False)
             logger.warning("%s 代理作战失败", self.stage_id)
             logger.debug(
@@ -538,14 +589,25 @@ class OperationSolver(SceneGraphSolver):
                 self.stage_id,
                 self.current_batch_repeat_count,
             )
-            self.tap_element("double_confirm/main", x_rate=1)
+            confirmed = self.tap_element("double_confirm/main", x_rate=1)
+            if (
+                confirmed
+                and self.on_single_battle_failure
+                and self.single_battle_started
+            ):
+                self.on_single_battle_failure("代理作战已放弃行动")
             return True
         elif scene == Scene.OPERATOR_RECOVER_POTION:
-            if is_game_date(getattr(config.conf, "medicine_use_all_date", None)):
+            if self.use_sanity_potion is True or (
+                self.use_sanity_potion is None
+                and is_game_date(getattr(config.conf, "medicine_use_all_date", None))
+            ):
                 logger.info("使用理智药")
                 self.tap((1635, 865))
                 return
-            use_medicine = config.conf.medicine_expire_days > 0
+            use_medicine = (
+                self.use_sanity_potion is None and config.conf.medicine_expire_days > 0
+            )
             if use_medicine:
                 img = cropimg(self.recog.img, ((1015, 515), (1170, 560)))
                 img = cv2.cvtColor(img, cv2.COLOR_RGB2HSV)

@@ -158,6 +158,7 @@ export const useConfigStore = defineStore('config', () => {
   const maa_rcl_theme = ref('Tales')
   const rcl = ref({})
   const rogue = ref({})
+  const event_rerun = ref({ enabled: false, use_sanity_potion: true })
   const garrison = ref({ mode: 'medals', match_limit: 1, target_wins: 3, run_id: '' })
   const sss = ref({ type: 1, ec: 1, scripts: [], run_id: '' })
   const paradox = ref({ scripts: [], run_id: '' })
@@ -279,16 +280,15 @@ export const useConfigStore = defineStore('config', () => {
 
   async function load_item() {
     const revision = ++itemLoadRevision
-    const response = await axios.get(`${import.meta.env.VITE_HTTP_URL}/item`)
+    const { data } = await axios.get(`${import.meta.env.VITE_HTTP_URL}/item`, {
+      params: { kind: 'workshop-materials' }
+    })
     if (revision !== itemLoadRevision) return
-    const mall_list = []
-    for (const i of response.data) {
-      mall_list.push({
-        value: i,
-        label: i
-      })
-    }
-    item_list.value = mall_list
+    item_list.value = data.map((option) =>
+      typeof option === 'string'
+        ? { value: option, label: option }
+        : { value: option.name, label: option.name, rarity: option.rarity }
+    )
   }
 
   function normalizeWeeklyPlan(rawPlan) {
@@ -644,6 +644,10 @@ export const useConfigStore = defineStore('config', () => {
       maa_rcl_theme.value = response.data.maa_rcl_theme
       rcl.value = response.data.rcl
       rogue.value = response.data.rogue
+      event_rerun.value = {
+        enabled: response.data.event_rerun?.enabled ?? false,
+        use_sanity_potion: response.data.event_rerun?.use_sanity_potion ?? true
+      }
       garrison.value = {
         mode: 'medals',
         match_limit: 1,
@@ -888,6 +892,7 @@ export const useConfigStore = defineStore('config', () => {
       maa_rcl_theme: maa_rcl_theme.value,
       rcl: rcl.value,
       rogue: rogue.value,
+      event_rerun: event_rerun.value,
       garrison: garrison.value,
       sss: sss.value,
       copilot: copilot.value,
@@ -1310,6 +1315,7 @@ export const useConfigStore = defineStore('config', () => {
     maa_rcl_theme,
     rcl,
     rogue,
+    event_rerun,
     garrison,
     sss,
     copilot,

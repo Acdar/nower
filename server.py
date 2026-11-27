@@ -1098,6 +1098,8 @@ def _is_html_navigation():
 def authorize_relay_request():
     if request.environ.get("mower.relay"):
         check_token()
+        if request.endpoint in {"static", "serve_index", "serve_basement_skill"}:
+            return {"error": "Not Found"}, 404
 
 
 @app.before_request
@@ -1454,12 +1456,10 @@ def device_operation_request():
 @app.route("/device/preflight", methods=["POST"])
 @app.route("/device/discover", methods=["POST"])
 @app.route("/device/start", methods=["POST"])
-@app.route("/device/avd/start", methods=["POST"])
-@app.route("/device/redroid/start", methods=["POST"])
-@app.route("/device/genymotion/start", methods=["POST"])
+@app.post("/device/<any(avd,redroid,genymotion):provider>/start")
 @require_token
 @device_operation_request()
-def device_preflight():
+def device_preflight(provider=None):
     from arknights_mower.__main__ import device_control
     from arknights_mower.utils.csleep import MowerExit
     from arknights_mower.utils.device.preflight import (
@@ -1471,14 +1471,10 @@ def device_preflight():
     payload = request.get_json(silent=True)
     discovery = request.path == "/device/discover"
     start_bound = request.path == "/device/start"
-    start_avd = request.path == "/device/avd/start"
-    start_redroid = request.path == "/device/redroid/start"
-    start_genymotion = request.path == "/device/genymotion/start"
-    start_confirmed = start_avd or start_redroid or start_genymotion
     allowed = {"device"} if discovery else {"device", "confirmed_package"}
     if discovery or request.path == "/device/preflight":
         allowed.add("start_manager")
-    if start_confirmed:
+    if provider is not None:
         allowed.add("confirmed_instance")
     if not isinstance(payload, dict) or set(payload) - allowed:
         return {
@@ -1491,7 +1487,7 @@ def device_preflight():
             "message": "管理服务启动参数必须是布尔值",
         }, 400
     device = payload.get("device", {})
-    if start_confirmed and (
+    if provider is not None and (
         not isinstance(payload.get("confirmed_instance"), str)
         or not payload["confirmed_instance"].strip()
     ):
@@ -1562,14 +1558,12 @@ def device_preflight():
             return device_control.start_bound(
                 configuration, confirmed_package=confirmed
             ).to_dict()
-        if start_confirmed:
-            launch = (
-                device_control.start_avd
-                if start_avd
-                else device_control.start_redroid
-                if start_redroid
-                else device_control.start_genymotion
-            )
+        if provider is not None:
+            launch = {
+                "avd": device_control.start_avd,
+                "redroid": device_control.start_redroid,
+                "genymotion": device_control.start_genymotion,
+            }[provider]
             return launch(
                 configuration,
                 confirmed_instance=payload["confirmed_instance"],
@@ -1857,6 +1851,19 @@ def load_config():
                     "error": "device_session_active",
                     "message": "设备会话正在运行，请停止任务后修改目标或截图、触控设置",
                 }, 409
+        from arknights_mower.utils.maa_copilot import missing_new_queue_scripts
+
+        try:
+            missing = missing_new_queue_scripts(config.conf, req)
+        except ValueError as exc:
+            return {"error": "invalid_configuration", "message": str(exc)}, 400
+        if missing:
+            return {
+                "error": "copilot_scripts_missing",
+                "code": "copilot_scripts_missing",
+                "missing_scripts": missing,
+                "message": "部分作业文件已不存在，请刷新作业库后重新导入",
+            }, 409
         requested_plan_key = str(req.pop("maa_weekly_plan_active", "")).strip()
         from arknights_mower.utils.config.weekly_plan_loader import (
             get_weekly_plan_manager,
@@ -2092,13 +2099,28 @@ def shop_list():
 
 @app.route("/item")
 def item_list():
-    from arknights_mower.data import workshop_formula
-
-    if request.args.get("kind") == "deer-fodder":
+    kind = request.args.get("kind")
+    if kind == "workshop-materials":
+        return workshop_material_options()
+    if kind == "deer-fodder":
         from arknights_mower.utils.workshop_fodder import deer_fodder_materials
 
         return deer_fodder_materials()
+
+    from arknights_mower.data import workshop_formula
+
     return list(workshop_formula.keys())
+
+
+@require_token
+def workshop_material_options():
+    from arknights_mower.data import workshop_formula
+    from arknights_mower.utils.workshop_recipes import workshop_material_rarities
+
+    return [
+        {"name": name, "rarity": rarity}
+        for name, rarity in workshop_material_rarities(workshop_formula).items()
+    ]
 
 
 @app.route("/depot/readdepot")
@@ -2167,6 +2189,80 @@ def stage_latest_activity():
         list(stage_data_full), key_mapping, int(time.time())
     )
     return build_options(selected, inventory)
+
+
+def _event_rerun_status(event):
+    from arknights_mower.solvers import record
+    from arknights_mower.utils.event_rerun import STAGE_SECONDS
+
+    reasons = {}
+    progress = (
+        record.event_rerun_status(event["key"], failure_reasons=reasons)
+        if event
+        else {}
+    )
+    stages = {stage["code"] for stage in event["stages"]} if event else set()
+    return {
+        "event": event,
+        "stage_seconds": STAGE_SECONDS,
+        "progress": {code: value for code, value in progress.items() if code in stages},
+        "failure_reasons": {
+            code: reason for code, reason in reasons.items() if code in stages
+        },
+        "retryable_failures": [
+            code
+            for code, status in progress.items()
+            if code in stages
+            and status == "failed"
+            and record.event_rerun_failure_retries(reasons.get(code))
+        ],
+    }
+
+
+def _read_event_rerun_status():
+    from arknights_mower.utils.event_rerun import current_rerun
+
+    with backup_lock:
+        try:
+            return _event_rerun_status(current_rerun())
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("读取复刻SS活动关卡或进度失败")
+            return {"message": "暂时无法读取复刻关卡进度，请稍后重试"}, 503
+
+
+@app.get("/stage/event-rerun")
+@require_token
+def stage_event_rerun_status():
+    return _read_event_rerun_status()
+
+
+@app.patch("/stage/event-rerun")
+@require_token
+def update_event_rerun_stage():
+    from arknights_mower.solvers import record
+    from arknights_mower.utils.event_rerun import current_rerun
+
+    data = request.get_json(silent=True)
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("event_key"), str)
+        or not isinstance(data.get("stage"), str)
+        or data.get("expected") not in ("pending", "attempted", "completed", "failed")
+        or type(data.get("completed")) is not bool
+    ):
+        return {"message": "关卡状态无效"}, 400
+    with backup_lock:
+        event = current_rerun()
+        if not event or data["event_key"] != event["key"]:
+            return {"message": "活动期次已变更，请刷新后重试"}, 409
+        code = data["stage"]
+        if not any(stage["code"] == code for stage in event["stages"]):
+            return {"message": "请选择本期普通战斗关"}, 400
+        if not record.set_event_rerun_completion(
+            event["key"], code, data["expected"], data["completed"]
+        ):
+            return {"message": "关卡正在执行或状态已变更，请刷新后重试"}, 409
+        return _event_rerun_status(event)
 
 
 @app.route("/stage/inventory-rules")
@@ -3604,56 +3700,178 @@ def import_from_image():
     return "排班已加载"
 
 
-@app.route("/maa-long-task-status")
+def _copilot_queue_status(settings, *, paradox):
+    from arknights_mower.solvers import record
+    from arknights_mower.utils.maa_copilot import queue_key
+
+    saved = (
+        record.load_maa_paradox_progress()
+        if paradox
+        else record.load_maa_copilot_progress()
+    )
+    items = record.copilot_item_statuses(settings, saved, paradox=paradox)
+    return {
+        **settings.model_dump(include={"run_id", "scripts"}),
+        "queue_key": queue_key(settings),
+        "items": items,
+        "completed": bool(items) and all(item == "completed" for item in items),
+    }
+
+
+@app.get("/maa-long-task-status")
 @require_token
 def maa_long_task_status():
     from arknights_mower.utils.maa_long_task import completion_status
 
     with backup_lock:
         try:
+            kind = request.args.get("kind")
+            if kind == "event_rerun":
+                return _read_event_rerun_status()
+            if kind in ("copilot", "paradox"):
+                return _copilot_queue_status(
+                    getattr(config.conf, kind), paradox=kind == "paradox"
+                )
             return completion_status(config.conf)
         except Exception:
             logger.exception("读取 MAA 大型任务完成状态失败")
             return {"message": "读取大型任务状态失败"}, 500
 
 
-@app.route("/maa-copilot", methods=["GET", "POST"])
+@app.patch("/maa-long-task-status")
 @require_token
-def maa_copilot_library():
+def update_copilot_item_status():
+    from arknights_mower.solvers import record
+    from arknights_mower.utils.maa_copilot import queue_key
+
+    kind = request.args.get("kind")
+    if kind not in ("copilot", "paradox"):
+        return {"message": "仅支持修改自动战斗和悖论模拟的作业状态"}, 405
+    data = request.get_json(silent=True)
+    if (
+        not isinstance(data, dict)
+        or not isinstance(data.get("queue_key"), str)
+        or type(data.get("index")) is not int
+        or data.get("expected") not in ("pending", "completed", "failed")
+        or type(data.get("completed")) is not bool
+    ):
+        return {"message": "作业状态无效"}, 400
+
+    with backup_lock:
+        settings = getattr(config.conf, kind)
+        if data["queue_key"] != queue_key(settings):
+            return {"message": "作业队列已变更，请刷新后重试"}, 409
+        if not 0 <= data["index"] < len(settings.scripts):
+            return {"message": "请选择队列中的作业"}, 400
+        paradox = kind == "paradox"
+        try:
+            if not record.set_copilot_item_completion(
+                settings,
+                data["queue_key"],
+                data["index"],
+                data["expected"],
+                data["completed"],
+                paradox=paradox,
+            ):
+                return {"message": "作业正在执行或状态已变更，请刷新后重试"}, 409
+            return _copilot_queue_status(settings, paradox=paradox)
+        except (OSError, ValueError, sqlite3.Error):
+            logger.exception("更新作业状态失败")
+            return {"message": "暂时无法更新作业状态，请刷新后重试"}, 503
+
+
+COPILOT_LIBRARY_ROUTE = "/<any('maa-copilot','maa-paradox','sss-copilot'):library>"
+
+
+def _copilot_roster_report(data, *, saved=False):
+    try:
+        from arknights_mower.utils.maa_copilot_roster import check_copilot_roster
+
+        if saved:
+            from arknights_mower.utils.maa_copilot_normalization import (
+                normalize_copilot,
+            )
+
+            normalize_copilot(data)
+        return check_copilot_roster(data)
+    except Exception:
+        logger.exception("无法完成普通作业练度检查")
+        return {
+            "status": "unknown",
+            "message": "暂时无法核对这份作业的干员练度。",
+            "gaps": [],
+            "can_borrow": False,
+        }
+
+
+@app.route(COPILOT_LIBRARY_ROUTE, methods=["GET", "POST"])
+@require_token
+def maa_copilot_library(library):
+    from arknights_mower.utils.config_backup import backup_entry_warning
     from arknights_mower.utils.maa_copilot import (
         MAX_SCRIPT_BYTES,
         list_scripts,
-        store_script,
+        parse_script,
+        store_parsed_script,
     )
 
-    with backup_lock:
-        try:
-            if request.method == "GET":
-                return {"scripts": list_scripts()}
-            upload = request.files.get("copilot")
-            if upload is None:
-                return {"message": "没有收到作业文件"}, 400
-            return store_script(upload.read(MAX_SCRIPT_BYTES + 1))
-        except (ValueError, TypeError, RecursionError):
-            return {
-                "message": "作业格式无效或存储已满，请检查文件并清理不再使用的作业"
-            }, 400
-        except OSError:
-            return {"message": "作业读写失败，请检查目录权限"}, 500
+    sss = library == "sss-copilot"
+    paradox = library == "maa-paradox"
+    try:
+        if request.method in ("GET", "HEAD"):
+            formations = {}
+            with backup_lock:
+                scripts = list_scripts(sss=sss, paradox=paradox, formations=formations)
+                warning = backup_entry_warning()
+            for script in scripts:
+                if script["id"] in formations:
+                    script["roster_check"] = _copilot_roster_report(
+                        formations[script["id"]], saved=True
+                    )
+            result = {"scripts": scripts}
+            if warning:
+                result["backup_warning"] = warning
+            return result
+        upload = request.files.get("copilot")
+        if upload is None:
+            return {"message": "没有收到作业文件"}, 400
+        data = parse_script(upload.read(MAX_SCRIPT_BYTES + 1), sss=sss, paradox=paradox)
+        with backup_lock:
+            result = store_parsed_script(data, sss=sss, paradox=paradox)
+    except (ValueError, TypeError, RecursionError):
+        label = "保全作业" if sss else "作业"
+        return {
+            "message": f"{label}格式无效或存储已满，请检查文件并清理不再使用的作业"
+        }, 400
+    except OSError:
+        return {"message": "作业读写失败，请检查目录权限"}, 500
+
+    if not (sss or paradox):
+        result["roster_check"] = _copilot_roster_report(data)
+    return result
 
 
-@app.delete("/maa-copilot/<script_id>")
+@app.delete(COPILOT_LIBRARY_ROUTE + "/<script_id>")
 @require_token
-def delete_maa_copilot(script_id):
+def delete_maa_copilot(library, script_id):
     from arknights_mower.utils.maa_copilot import script_path
 
     with backup_lock, maa_maintenance_lock:
-        if any(item.id == script_id for item in config.conf.copilot.scripts):
+        queue = {
+            "maa-copilot": "copilot",
+            "maa-paradox": "paradox",
+            "sss-copilot": "sss",
+        }[library]
+        if any(item.id == script_id for item in getattr(config.conf, queue).scripts):
             return {"message": "请先将作业移出执行队列"}, 409
         if _maa_busy_response():
             return {"message": "MAA 正在使用中，请等待任务结束后删除作业"}, 409
         try:
-            script_path(script_id).unlink(missing_ok=True)
+            script_path(
+                script_id,
+                sss=library == "sss-copilot",
+                paradox=library == "maa-paradox",
+            ).unlink(missing_ok=True)
         except ValueError:
             return {"message": "作业标识无效"}, 400
         except OSError:
@@ -3677,94 +3895,6 @@ def maa_event_shop_navigation():
         except (ValueError, OSError):
             logger.exception("读取活动商店资源失败")
             return {"message": "活动商店资源无效，请更新资源包"}, 400
-
-
-@app.route("/maa-paradox", methods=["GET", "POST"])
-@require_token
-def maa_paradox_library():
-    from arknights_mower.utils.maa_copilot import (
-        MAX_SCRIPT_BYTES,
-        list_scripts,
-        store_script,
-    )
-
-    with backup_lock:
-        try:
-            if request.method in ("GET", "HEAD"):
-                return {"scripts": list_scripts(paradox=True)}
-            upload = request.files.get("copilot")
-            if upload is None:
-                return {"message": "没有收到作业文件"}, 400
-            return store_script(upload.read(MAX_SCRIPT_BYTES + 1), paradox=True)
-        except (ValueError, TypeError, RecursionError):
-            return {
-                "message": "作业格式无效或存储已满，请检查文件并清理不再使用的作业"
-            }, 400
-        except OSError:
-            return {"message": "作业读写失败，请检查目录权限"}, 500
-
-
-@app.delete("/maa-paradox/<script_id>")
-@require_token
-def delete_maa_paradox(script_id):
-    from arknights_mower.utils.maa_copilot import script_path
-
-    with backup_lock, maa_maintenance_lock:
-        if any(item.id == script_id for item in config.conf.paradox.scripts):
-            return {"message": "请先将作业移出执行队列"}, 409
-        if _maa_busy_response():
-            return {"message": "MAA 正在使用中，请等待任务结束后删除作业"}, 409
-        try:
-            script_path(script_id, paradox=True).unlink(missing_ok=True)
-        except ValueError:
-            return {"message": "作业标识无效"}, 400
-        except OSError:
-            return {"message": "删除作业失败，请检查目录权限"}, 500
-    return {"ok": True}
-
-
-@app.route("/sss-copilot", methods=["GET", "POST"])
-@require_token
-def upload_sss_copilot():
-    from arknights_mower.utils.maa_copilot import (
-        MAX_SCRIPT_BYTES,
-        list_scripts,
-        store_script,
-    )
-
-    with backup_lock:
-        try:
-            if request.method == "GET":
-                return {"scripts": list_scripts(sss=True)}
-            upload = request.files.get("copilot")
-            if upload is None:
-                return {"message": "没有收到作业文件"}, 400
-            return store_script(upload.read(MAX_SCRIPT_BYTES + 1), sss=True)
-        except (ValueError, TypeError, RecursionError):
-            return {
-                "message": "保全作业格式无效或存储已满，请检查文件并清理不再使用的作业"
-            }, 400
-        except OSError:
-            return {"message": "作业读写失败，请检查目录权限"}, 500
-
-
-@app.delete("/sss-copilot/<script_id>")
-@require_token
-def delete_sss_copilot(script_id):
-    from arknights_mower.utils.maa_copilot import script_path
-
-    with backup_lock, maa_maintenance_lock:
-        if any(item.id == script_id for item in config.conf.sss.scripts):
-            return {"message": "请先将作业移出执行队列"}, 409
-        if _maa_busy_response():
-            return {"message": "MAA 正在使用中，请等待任务结束后删除作业"}, 409
-        try:
-            script_path(script_id, sss=True).unlink(missing_ok=True)
-        except ValueError:
-            return {"message": "作业标识无效"}, 400
-        except OSError:
-            return {"message": "删除作业失败，请检查目录权限"}, 500
-    return {"ok": True}
 
 
 @app.route("/resource-update/manual", methods=["POST"])
@@ -3938,9 +4068,15 @@ def get_maa_check_status():
     }
 
 
-@app.route("/maa-update/info")
+MAA_UPDATE_ROUTE = "/<any('maa-update','maa-resource-update'):target>"
+
+
+@app.get(MAA_UPDATE_ROUTE + "/info")
 @require_token
-def get_maa_update_info():
+def get_maa_update_info(target):
+    if target == "maa-resource-update":
+        return _get_maa_resource_update_info()
+
     from arknights_mower.utils.maa_update import (
         MaaUpdateError,
         backup_path_for,
@@ -4026,9 +4162,12 @@ def get_maa_update_info():
     return result
 
 
-@app.route("/maa-update/check", methods=["POST"])
+@app.post(MAA_UPDATE_ROUTE + "/check")
 @require_token
-def check_maa_update():
+def check_maa_update(target):
+    if target == "maa-resource-update":
+        return _check_maa_resource_update()
+
     from arknights_mower.utils.maa_update import (
         MaaUpdateError,
         get_latest_release,
@@ -4119,9 +4258,12 @@ def check_maa_update():
     }
 
 
-@app.route("/maa-update/start", methods=["POST"])
+@app.post(MAA_UPDATE_ROUTE + "/start")
 @require_token
-def start_maa_update():
+def start_maa_update(target):
+    if target == "maa-resource-update":
+        return _start_maa_resource_update()
+
     from arknights_mower.utils.maa_update import (
         MaaUpdateError,
         has_maa_installation,
@@ -4274,15 +4416,15 @@ def get_maa_mirrorchyan_status():
     return {"ok": status.valid, **status.as_dict()}
 
 
-@app.route("/maa-update/status")
+@app.get(MAA_UPDATE_ROUTE + "/status")
 @require_token
-def get_maa_update_status():
+def get_maa_update_status(target):
+    if target == "maa-resource-update":
+        return {"ok": True, "job": _maa_resource_update_snapshot()}
     return {"ok": True, "job": _maa_update_snapshot()}
 
 
-@app.route("/maa-resource-update/info")
-@require_token
-def get_maa_resource_update_info():
+def _get_maa_resource_update_info():
     from arknights_mower.utils.maa_resource_update import (
         read_maa_resource_info,
         resource_backup_path,
@@ -4343,9 +4485,7 @@ def get_maa_resource_update_info():
     return result
 
 
-@app.route("/maa-resource-update/check", methods=["POST"])
-@require_token
-def check_maa_resource_update():
+def _check_maa_resource_update():
     from arknights_mower.utils.maa_resource_update import (
         get_maa_resource_release,
         read_maa_resource_info,
@@ -4406,9 +4546,7 @@ def check_maa_resource_update():
     }
 
 
-@app.route("/maa-resource-update/start", methods=["POST"])
-@require_token
-def start_maa_resource_update():
+def _start_maa_resource_update():
     from arknights_mower.utils.maa_resource_update import (
         parse_resource_version,
         read_maa_resource_info,
@@ -4494,12 +4632,6 @@ def start_maa_resource_update():
                 }
             )
             thread.start()
-    return {"ok": True, "job": _maa_resource_update_snapshot()}
-
-
-@app.route("/maa-resource-update/status")
-@require_token
-def get_maa_resource_update_status():
     return {"ok": True, "job": _maa_resource_update_snapshot()}
 
 

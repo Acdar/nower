@@ -12,6 +12,7 @@ from pydantic import (
     TypeAdapter,
     field_serializer,
     field_validator,
+    model_serializer,
     model_validator,
 )
 
@@ -201,7 +202,7 @@ class CopilotAdditionalConf(ConfModel):
 
 class CopilotConf(ConfModel):
     run_id: str = Field(default="", max_length=64)
-    scripts: list[CopilotScriptConf] = Field(default_factory=list, max_length=32)
+    scripts: list[CopilotScriptConf] = Field(default_factory=list)
     formation: bool = False
     formation_index: int = Field(default=0, ge=0, le=4)
     use_sanity_potion: bool = False
@@ -212,6 +213,11 @@ class CopilotConf(ConfModel):
     user_additional: list[CopilotAdditionalConf] = Field(
         default_factory=list, max_length=12
     )
+
+
+class EventRerunConf(ConfModel):
+    enabled: bool = False
+    use_sanity_potion: bool = True
 
 
 class RogueRecruitConf(ConfModel):
@@ -227,7 +233,16 @@ class LongTaskWindow(ConfModel):
 class WeeklyLongTaskWindow(LongTaskWindow):
     weekdays: list[Annotated[int, Field(strict=True, ge=0, le=6)]]
     task_type: (
-        Literal["rogue", "copilot", "paradox", "sss", "rcl", "ra", "sf", "garrison"]
+        Literal[
+            "rogue",
+            "copilot",
+            "paradox",
+            "sss",
+            "rcl",
+            "ra",
+            "sf",
+            "garrison",
+        ]
         | None
     ) = None
 
@@ -264,9 +279,7 @@ class LongTaskPart(ConfModel):
         id: str = Field(pattern=r"^[a-f0-9]{64}$")
 
     class ParadoxConf(ConfModel):
-        scripts: list["LongTaskPart.ParadoxQueueItem"] = Field(
-            default_factory=list, max_length=32
-        )
+        scripts: list["LongTaskPart.ParadoxQueueItem"] = Field(default_factory=list)
         run_id: str = Field(default="", max_length=128)
 
     paradox: ParadoxConf = Field(default_factory=ParadoxConf)
@@ -395,9 +408,7 @@ class LongTaskPart(ConfModel):
         times: int = Field(default=1, ge=1, le=9999, strict=True)
 
     class SSSConf(ConfModel):
-        scripts: list["LongTaskPart.SSSQueueItem"] = Field(
-            default_factory=list, max_length=32
-        )
+        scripts: list["LongTaskPart.SSSQueueItem"] = Field(default_factory=list)
         run_id: str = Field(default="", max_length=128)
         type: int = 1
         "关卡"
@@ -617,6 +628,7 @@ class RegularTaskPart(ConfModel):
     "活动签到"
     maa_enable: bool = True
     "日常任务（兼容旧字段）"
+    event_rerun: EventRerunConf = Field(default_factory=EventRerunConf)
     stage_plan_enable: bool = True
     "刷理智周计划开关"
     stage_plan_runner: Literal["maa", "mower"] = "maa"
@@ -695,9 +707,19 @@ class WorkShopItem(ConfModel):
     "子项下限"
     self_upper_limit: int = 30
     "自己上限"
+    material_rarities: list[Literal[2, 3, 4, 5]] = Field(default_factory=list)
+    "整档选择的精英材料稀有度"
+
+    @model_serializer(mode="wrap")
+    def serialize_workshop_item(self, handler):
+        data = handler(self)
+        if not data.get("material_rarities"):
+            data.pop("material_rarities", None)
+        return data
 
 
 class WorkshopDeerFodderItem(WorkShopItem):
+    material_rarities: list[Literal[2, 3]] = Field(default_factory=list)
     children_lower_limit: int = Field(default=20, ge=0, le=999999)
     self_upper_limit: int = Field(default=9999, ge=0, le=999999)
 
@@ -1391,6 +1413,25 @@ class Conf(
             data.pop("device", None)
         if not isinstance(data, dict):
             return data
+        # Retire only the windows that selected the former rerun long task.
+        rerun_default = data.get("maa_long_task_type") == "event_rerun"
+        weekly = data.get("maa_long_task_weekly_windows")
+        if rerun_default:
+            data["maa_long_task_type"] = "rogue"
+            if weekly is None:
+                data["maa_long_task_weekly_windows"] = []
+        if isinstance(weekly, list):
+            data["maa_long_task_weekly_windows"] = [
+                row
+                for row in weekly
+                if not (
+                    isinstance(row, dict)
+                    and (
+                        row.get("task_type") == "event_rerun"
+                        or (rerun_default and not row.get("task_type"))
+                    )
+                )
+            ]
         # 旧访友开关只迁移启用状态，访友和购物统一交给 Mower。
         old_visit_friend = data.pop("visit_friend", None)
         if old_visit_friend is not None:

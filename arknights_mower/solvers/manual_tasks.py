@@ -313,6 +313,6 @@ def _run_single(scheduler, kind):
     elif kind == TaskTypes.STAGE_PLAN:
         if conf.stage_plan_runner == "maa":
             return scheduler.maa_plan_solver(["Fight", "Award"], manual=True)
-        scheduler.mower_plan_solver(manual=True)
+        return scheduler.mower_plan_solver(manual=True)
     elif kind in LONG_TASKS:
         return scheduler.maa_plan_solver([], manual=True, long_task=LONG_TASKS[kind])

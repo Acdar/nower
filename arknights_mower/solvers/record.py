@@ -2,10 +2,11 @@
 import collections
 import copy
 import json
+import os
 import pickle
 import sqlite3
 import traceback
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from threading import Event, Lock
 
@@ -39,10 +40,15 @@ _DB_TABLE_STMTS = (
     "mood_event TEXT"
     ")",
     "CREATE TABLE IF NOT EXISTS saved_state (time TEXT,state BLOB)",
+    "CREATE TABLE IF NOT EXISTS monthly_card_reminder ("
+    "id INTEGER PRIMARY KEY CHECK(id = 1), game_day TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS maa_paradox_progress ("
     "id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS maa_sss_progress ("
     "id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS event_rerun_progress ("
+    "event_key TEXT NOT NULL, stage TEXT NOT NULL, status TEXT NOT NULL,"
+    "PRIMARY KEY (event_key, stage))",
     "CREATE TABLE IF NOT EXISTS garrison_progress ("
     "id INTEGER PRIMARY KEY CHECK(id = 1), payload TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS maa_copilot_progress ("
@@ -421,6 +427,37 @@ def save_current_state():
     return save_state_to_db(current_state())
 
 
+def claim_monthly_card_reminder(day: date) -> tuple[bool, str | None]:
+    with _conn() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        previous = connection.execute(
+            "SELECT game_day FROM monthly_card_reminder WHERE id = 1"
+        ).fetchone()
+        changed = connection.execute(
+            "INSERT INTO monthly_card_reminder VALUES (1, ?) "
+            "ON CONFLICT(id) DO UPDATE SET game_day = excluded.game_day "
+            "WHERE monthly_card_reminder.game_day < excluded.game_day",
+            (day.isoformat(),),
+        ).rowcount
+        connection.commit()
+    return changed == 1, previous[0] if previous else None
+
+
+def restore_monthly_card_reminder(day: date, previous_day: str | None) -> None:
+    with _conn() as connection:
+        if previous_day is None:
+            connection.execute(
+                "DELETE FROM monthly_card_reminder WHERE id = 1 AND game_day = ?",
+                (day.isoformat(),),
+            )
+        else:
+            connection.execute(
+                "UPDATE monthly_card_reminder SET game_day = ? WHERE id = 1 AND game_day = ?",
+                (previous_day, day.isoformat()),
+            )
+        connection.commit()
+
+
 def maa_event_shop_completed(activity_id, start_ts):
     return bool(
         _fetchall(
@@ -460,6 +497,206 @@ def load_maa_copilot_progress():
             "SELECT payload FROM maa_copilot_progress WHERE id = 1"
         ).fetchone()
     return json.loads(row[0]) if row else {}
+
+
+@contextmanager
+def _edit_copilot_progress(paradox):
+    table = "maa_paradox_progress" if paradox else "maa_copilot_progress"
+    with _conn() as connection, connection:
+        connection.execute("BEGIN IMMEDIATE")
+        row = connection.execute(f"SELECT payload FROM {table} WHERE id = 1").fetchone()
+        progress = json.loads(row[0]) if row else {}
+        before = progress.copy()
+        yield progress
+        if progress != before:
+            connection.execute(
+                f"INSERT OR REPLACE INTO {table} VALUES (1, ?)",
+                (json.dumps(progress),),
+            )
+
+
+def _clear_copilot_failure(progress):
+    progress["failed"] = False
+    progress.pop("failed_index", None)
+    progress.pop("waiting_for_roster", None)
+
+
+def _prepare_copilot_progress(progress, conf, key, *, paradox):
+    from arknights_mower.utils.maa_copilot import run_key
+
+    settings_key = key if paradox else run_key(conf)
+    if not paradox:
+        # Older ordinary queues hashed the opt-in roster setting only when enabled.
+        field = "settings_key" if "settings_key" in progress else "key"
+        previous = progress.get(field)
+        if previous and previous not in (key, settings_key):
+            if previous == run_key(conf, legacy_roster=True):
+                progress[field] = settings_key
+        if progress.get("waiting_for_roster"):
+            _clear_copilot_failure(progress)
+
+    if "settings_key" not in progress and progress.get("key") == settings_key:
+        progress.update(key=key, settings_key=settings_key)
+    if progress.get("key") != key:
+        progress.clear()
+        progress.update(key=key, next=0, failed=False, settings_key=settings_key)
+    elif progress.get("settings_key") != settings_key:
+        if "settings_key" in progress:
+            _clear_copilot_failure(progress)
+        progress["settings_key"] = settings_key
+
+
+def prepare_copilot_progress(conf, fallback, *, paradox=False):
+    from arknights_mower.utils.maa_copilot import queue_key
+
+    key = queue_key(conf)
+    with _edit_copilot_progress(paradox) as progress:
+        if not progress:
+            progress.update(fallback)
+        _prepare_copilot_progress(progress, conf, key, paradox=paradox)
+    return progress
+
+
+def _copilot_attempt_path(paradox):
+    kind = "paradox" if paradox else "copilot"
+    return get_path(f"@app/tmp/{kind}-attempt.json")
+
+
+def _running_copilot_item(progress, paradox):
+    from arknights_mower.utils.update_runtime import read_json, registered_process_alive
+
+    attempt = progress.get("attempt") or {}
+    if attempt.get("active"):
+        # A backup or another profile can carry the progress row, but not its live owner.
+        owner = read_json(_copilot_attempt_path(paradox), {})
+        if owner.get("token") == attempt["token"] and registered_process_alive(owner):
+            return attempt["index"]
+    return None
+
+
+def copilot_item_statuses(conf, saved, *, paradox=False):
+    from arknights_mower.utils.maa_copilot import queue_key
+
+    key = queue_key(conf)
+    saved = saved.copy()
+    _prepare_copilot_progress(saved, conf, key, paradox=paradox)
+    first = saved.get("next", 0)
+    if type(first) is not int or not 0 <= first <= len(conf.scripts):
+        return ["pending"] * len(conf.scripts)
+    result = ["completed"] * first + ["pending"] * (len(conf.scripts) - first)
+    for index in saved.get("completed_items", ()):
+        result[index] = "completed"
+    if saved.get("failed") and first < len(result):
+        result[saved.get("failed_index", first)] = "failed"
+    running = _running_copilot_item(saved, paradox)
+    if running is not None:
+        result[running] = "running"
+    return result
+
+
+def _mark_copilot_item(progress, index, completed):
+    first = progress["next"]
+    extra = set(progress.get("completed_items", ()))
+    if completed:
+        extra.add(index)
+        while first in extra:
+            extra.remove(first)
+            first += 1
+    elif index < first:
+        extra.update(range(index + 1, first))
+        first = index
+    else:
+        extra.discard(index)
+    progress.update(next=first, completed_items=sorted(extra))
+
+
+def set_copilot_item_completion(
+    conf, key, index, expected, completed, *, paradox=False
+):
+    from arknights_mower.utils.maa_copilot import queue_key
+
+    if (
+        key != queue_key(conf)
+        or type(index) is not int
+        or not 0 <= index < len(conf.scripts)
+    ):
+        return False
+    with _edit_copilot_progress(paradox) as progress:
+        current = copilot_item_statuses(conf, progress, paradox=paradox)[index]
+        desired = "completed" if completed else "pending"
+        if current == "running" or current not in (expected, desired):
+            return False
+        if current == desired:
+            return True
+        _prepare_copilot_progress(progress, conf, key, paradox=paradox)
+        if progress.get("failed"):
+            failed = progress.get("failed_index", progress["next"])
+            if index == failed:
+                _clear_copilot_failure(progress)
+            else:
+                progress["failed_index"] = failed
+        if progress.get("attempt", {}).get("index") == index:
+            progress.pop("attempt")
+        _mark_copilot_item(progress, index, completed)
+        return True
+
+
+def claim_copilot_item(conf, expected_key, token, *, paradox=False):
+    from arknights_mower.utils.maa_copilot import queue_key
+    from arknights_mower.utils.update_runtime import process_identity, write_json
+
+    key = queue_key(conf)
+    if key != expected_key:
+        return None
+    with _edit_copilot_progress(paradox) as progress:
+        if progress.get("key") != key:
+            return None
+        _prepare_copilot_progress(progress, conf, key, paradox=paradox)
+        if (
+            progress["failed"]
+            or progress["next"] >= len(conf.scripts)
+            or _running_copilot_item(progress, paradox) is not None
+        ):
+            return None
+        pid = os.getpid()
+        write_json(
+            _copilot_attempt_path(paradox),
+            dict(token=token, pid=pid, **process_identity(pid)),
+        )
+        progress["attempt"] = {
+            "index": progress["next"],
+            "token": token,
+            "active": True,
+        }
+    return progress
+
+
+def apply_copilot_result(progress, key, token, outcome):
+    attempt = progress.get("attempt", {})
+    if progress.get("key") != key or attempt.get("token") != token:
+        return
+    index = attempt["index"]
+    if outcome == "released":
+        # A matching terminal callback may arrive after running() returns.
+        progress["attempt"] = {"index": index, "token": token}
+    else:
+        progress.pop("attempt")
+        if outcome == "completed":
+            _mark_copilot_item(progress, index, True)
+        elif outcome == "failed":
+            progress.update(failed=True, failed_index=index)
+
+
+def finish_copilot_item(key, token, outcome, *, paradox=False):
+    with _edit_copilot_progress(paradox) as progress:
+        if (
+            progress.get("key") != key
+            or progress.get("attempt", {}).get("token") != token
+        ):
+            return None
+        _copilot_attempt_path(paradox).unlink(missing_ok=True)
+        apply_copilot_result(progress, key, token, outcome)
+    return progress
 
 
 def load_maa_blackflow_progress(*, boss=False):
@@ -520,6 +757,152 @@ def save_maa_sss_progress(progress):
             (json.dumps(progress),),
         )
         connection.commit()
+
+
+EVENT_RERUN_PROXY_LOCKED = "目标关卡尚未解锁代理指挥"
+
+
+def event_rerun_failure_retries(reason):
+    return reason != EVENT_RERUN_PROXY_LOCKED
+
+
+def _event_rerun_records(event_key):
+    path = get_path("@app/tmp/data.db")
+    try:
+        path.stat()
+    except FileNotFoundError:
+        return {}
+    with closing(
+        sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    ) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_schema WHERE type = 'table' "
+            "AND name = 'event_rerun_progress'"
+        ).fetchone():
+            return {}
+        return dict(
+            conn.execute(
+                "SELECT stage, status FROM event_rerun_progress WHERE event_key = ?",
+                (event_key,),
+            )
+        )
+
+
+def load_event_rerun_progress(event_key, *, failure_reasons=None):
+    progress = {}
+    for stage, value in _event_rerun_records(event_key).items():
+        status, _, reason = value.partition(":")
+        progress[stage] = status
+        if failure_reasons is not None and status == "failed" and reason:
+            failure_reasons[stage] = reason
+    return progress
+
+
+def _replace_event_rerun_stage(event_key, stage, previous, status):
+    with _conn() as connection, connection:
+        if previous == "pending":
+            changed = connection.execute(
+                "INSERT OR IGNORE INTO event_rerun_progress VALUES (?, ?, ?)",
+                (event_key, stage, status),
+            )
+        else:
+            changed = connection.execute(
+                "UPDATE event_rerun_progress SET status = ? "
+                "WHERE event_key = ? AND stage = ? AND status = ?",
+                (status, event_key, stage, previous),
+            )
+        return changed.rowcount == 1
+
+
+def claim_event_rerun_stage(event_key, stage, previous="pending"):
+    return _replace_event_rerun_stage(event_key, stage, previous, "attempted")
+
+
+_event_rerun_lock = Lock()
+_active_rerun_stages = set()
+
+
+@contextmanager
+def event_rerun_execution(event_key, stage):
+    key = (event_key, stage)
+    with _event_rerun_lock:
+        previous = _event_rerun_records(event_key).get(stage, "pending")
+        status, _, reason = previous.partition(":")
+        admitted = key not in _active_rerun_stages and (
+            status == "pending"
+            or (status == "failed" and event_rerun_failure_retries(reason))
+        )
+        if admitted:
+            _active_rerun_stages.add(key)
+    try:
+        yield previous if admitted else None
+    finally:
+        if admitted:
+            with _event_rerun_lock:
+                _active_rerun_stages.discard(key)
+
+
+def event_rerun_status(event_key, *, failure_reasons=None):
+    with _event_rerun_lock:
+        progress = load_event_rerun_progress(event_key, failure_reasons=failure_reasons)
+        for opening, stage in _active_rerun_stages:
+            if opening == event_key:
+                progress[stage] = "running"
+                if failure_reasons is not None:
+                    failure_reasons.pop(stage, None)
+        return progress
+
+
+def set_event_rerun_completion(event_key, stage, expected, completed):
+    with _event_rerun_lock:
+        if (event_key, stage) in _active_rerun_stages:
+            return False
+        with _conn() as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            key = (event_key, stage)
+            row = connection.execute(
+                "SELECT status FROM event_rerun_progress WHERE event_key = ? AND stage = ?",
+                key,
+            ).fetchone()
+            current = row[0].partition(":")[0] if row else "pending"
+            desired = "completed" if completed else "pending"
+            if current == desired:
+                return True
+            if current != expected:
+                return False
+            if completed:
+                connection.execute(
+                    "INSERT OR REPLACE INTO event_rerun_progress VALUES (?, ?, 'completed')",
+                    key,
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM event_rerun_progress WHERE event_key = ? AND stage = ?",
+                    key,
+                )
+            return True
+
+
+def release_event_rerun_stage(event_key, stage, previous="pending"):
+    if previous != "pending":
+        _replace_event_rerun_stage(event_key, stage, "attempted", previous)
+        return
+    with _conn() as connection, connection:
+        connection.execute(
+            "DELETE FROM event_rerun_progress "
+            "WHERE event_key = ? AND stage = ? AND status = 'attempted'",
+            (event_key, stage),
+        )
+
+
+def fail_event_rerun_stage(event_key, stage, reason, *, attempted, previous="pending"):
+    _replace_event_rerun_stage(
+        event_key, stage, "attempted" if attempted else previous, f"failed:{reason}"
+    )
+
+
+def complete_event_rerun_stage(event_key, stage):
+    _replace_event_rerun_stage(event_key, stage, "attempted", "completed")
 
 
 def load_garrison_progress():

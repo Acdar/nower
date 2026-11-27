@@ -106,6 +106,15 @@ def test_sort_waits_only_for_required_feedback(monkeypatch, enabled):
     assert solver.sleep.call_count == (1 if enabled else 0)
 
 
+@pytest.mark.parametrize("enabled", [False, True])
+def test_search_keeps_existing_room_sort_once_arrow_is_read(monkeypatch, enabled):
+    monkeypatch.setattr(config.conf, "low_frame_rate_mode", enabled)
+    solver = sort_reader([None, ("心情", False)])
+    solver.switch_arrange_order("心情", "room_2_2", refresh=False)
+    solver.tap.assert_not_called()
+    assert solver.detect_arrange_order.call_count == 2
+
+
 def test_disabled_reset_without_scroll_neither_taps_nor_captures(monkeypatch):
     monkeypatch.setattr(config.conf, "low_frame_rate_mode", False)
     solver = BaseMixin()
@@ -261,15 +270,23 @@ def test_resting_operator_shortcut_only_runs_with_adaptation_disabled(
 
 @pytest.mark.parametrize("opened", [False, True])
 def test_fast_training_search_stops_at_unchanged_end_page(monkeypatch, opened):
-    from arknights_mower.solvers.base_schedule import BaseSchedulerSolver
+    from arknights_mower.solvers.base_schedule import (
+        BaseSchedulerSolver,
+        TraineeCardUnavailable,
+    )
+    from arknights_mower.utils import schedule_roster
+
+    monkeypatch.setattr(schedule_roster, "cached_training_requirement", lambda _: None)
 
     monkeypatch.setattr(config.conf, "low_frame_rate_mode", False)
     solver = object.__new__(BaseSchedulerSolver)
+    solver.op_data = SimpleNamespace(profession_filter={"砾"})
+    solver.detect_arrange_order = MagicMock(return_value=("等级", False))
     solver.profession_filter = MagicMock()
     solver.scan_agent = MagicMock(
         return_value=([], page(("杜林", "芬", "苍苔", "炎熔")))
     )
-    solver.recog = SimpleNamespace(_img=None)
+    solver.recog = SimpleNamespace(_img=None, img=None)
     solver.sleep = MagicMock()
     sidebar = configure_real_filter(
         solver, monkeypatch, initial="SPECIAL", opened=opened, train=True
@@ -287,9 +304,10 @@ def test_fast_training_search_stops_at_unchanged_end_page(monkeypatch, opened):
     # 本用例只关心调用方在整页未变化时的滑动预算。
     settled = page(("杜林", "芬", "苍苔", "炎熔"))
     solver.wait_for_agent_page = MagicMock(return_value=settled)
-    solver.observe_agent_page = MagicMock(return_value=None)
-    with pytest.raises(AgentSelectionNotReady, match="末尾"):
+    with pytest.raises(TraineeCardUnavailable, match="末尾") as missing:
         solver.choose_train_ope("砾")
+    assert "训练位选人时未识别到砾的可选卡片" in str(missing.value)
+    assert missing.value.source is None and "基础技能" in str(missing.value)
     assert not sidebar["opened"] and sidebar["label"] == "SPECIAL"
     solver.profession_filter.assert_called_once_with("SPECIAL")
     assert solver.device.tap.call_count == int(opened)
