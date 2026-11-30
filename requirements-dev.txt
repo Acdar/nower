@@ -228,7 +228,7 @@ opencv-python-headless==4.11.0.86
     #   -r requirements.txt
     #   ddddocr
     #   rapidocr
-orjson==3.10.18
+orjson==3.13.0
     # via
     #   -r requirements.txt
     #   langgraph-sdk
@@ -358,7 +358,7 @@ requests-toolbelt==1.0.0
     # via
     #   -r requirements.txt
     #   langsmith
-rjieba==0.2.1
+rjieba==0.2.2
     # via -r requirements.txt
 scikit-image==0.23.2
     # via -r requirements-dev.in

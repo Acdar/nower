@@ -93,14 +93,6 @@ class AgentSelectionPageChanged(AgentSelectionNotReady):
     """选人已退出到入住信息页，禁止继续筛选复位或选人输入。"""
 
 
-# 选中描边实测约 7px 厚且贯通整条边；上方/下方相邻卡片擦进裁切框的边框只有
-# 1~3 行，卡片自带的青色技能图标只覆盖长边的一小段宽度。按厚度过滤后，
-# 只有真正的选中描边能让整条边都达到该厚度。
-CARD_FRAME_MIN_THICKNESS = 4
-# 选中描边应覆盖整条边：实机选中卡为 1.0，图标/相邻卡边框最多 0.273。
-CARD_FRAME_EDGE_COVERAGE = 0.6
-
-
 def agent_card_selected(img, scope, *, train=False):
     """读取选人卡片四周的青蓝色选中边框。
 
@@ -147,34 +139,45 @@ def agent_card_selected(img, scope, *, train=False):
             return False
         return None
     frame = cv2.cvtColor(img[top:bottom, left:right], cv2.COLOR_RGB2HSV)
-    blue = cv2.inRange(frame, (96, 140, 160), (105, 255, 255)) > 0
-    # 略过角落；按列/行统计「连续够厚」的青蓝覆盖比例，而不是边缘区域的平均
-    # 像素：均值会把相邻卡片的边框、卡片右下等处的零星青蓝也算进来。
-    upper = (blue[:8, 8:-8].sum(axis=0) >= CARD_FRAME_MIN_THICKNESS).mean()
-    lower = (blue[-8:, 8:-8].sum(axis=0) >= CARD_FRAME_MIN_THICKNESS).mean()
-    side = max(
-        (blue[8:-8, :8].sum(axis=1) >= CARD_FRAME_MIN_THICKNESS).mean(),
-        (blue[8:-8, -8:].sum(axis=1) >= CARD_FRAME_MIN_THICKNESS).mean(),
-    )
-    if min(upper, lower, side) > CARD_FRAME_EDGE_COVERAGE:
+    # 卡片右侧阴影使蓝框亮度降到约 140，仍须满足色相和饱和度条件。
+    blue_min = (96, 140, 160 if train else 140)
+    blue_max = (105, 255, 255)
+    blue = cv2.inRange(frame, blue_min, blue_max) > 0
+    # 略过角落；完整边框用上下沿及任一侧确认。
+    upper = blue[:8, 8:-8].mean()
+    lower = blue[-8:, 8:-8].mean()
+    left_side = blue[8:-8, :8].mean()
+    right_side = blue[8:-8, -8:].mean()
+    if upper > 0.45 and lower > 0.45 and max(left_side, right_side) > 0.45:
         return True
     # 滚动通告只遮住上沿时，使用下沿靠上的像素和左右两侧确认。
     # 相邻下排卡片的上沿会落在下沿靠下的像素，不能据此判为选中。
-    lower_inner = (blue[-8:-5, 8:-8].sum(axis=1) >= CARD_FRAME_MIN_THICKNESS).mean()
-    if lower_inner > CARD_FRAME_EDGE_COVERAGE and side > CARD_FRAME_EDGE_COVERAGE:
+    lower_inner = blue[-8:-5, 8:-8].mean()
+    if lower_inner > 0.45 and min(left_side, right_side) > 0.45:
         return True
-    # 上沿的青色状态图标与下排蓝框可同时覆盖少量横边。
-    # 两条竖边及下沿前段均缺失时，普通卡片明确未选中。
-    if not train and max(upper, lower) < 0.45 and lower_inner < 0.20 and side < 0.20:
+    if max(upper, lower) >= 0.45:
+        return None
+    if min(upper, lower) < 0.20:
         return False
-    # 上下长边只要有一条不成形，蓝色就不是本卡的选中框：相邻卡片的边框只能
-    # 擦到最外侧几行、卡片自带图标只能覆盖一小段宽度都凑不出厚描边。判为未
-    # 选中，避免整页校验的每一帧都被当成「判定不明确」丢弃。
-    # 注意左右侧带会被左右相邻卡片的竖边框污染，所以只参与上面的确认，
-    # 不能用来反推未选中。
-    if min(upper, lower) < CARD_FRAME_EDGE_COVERAGE:
-        return False
-    return None
+    if train or lower_inner >= 0.20:
+        return None
+    # 状态图标和下排蓝框可以同时进入横边取样。通过卡片外侧的下沿前段，
+    # 确认取样中的竖边能否由同排相邻卡片的蓝框解释。
+    half_width = (right - left) // 2
+    for side, start, end in (
+        (left_side, left - half_width, left - 8),
+        (right_side, right + 8, right + half_width),
+    ):
+        if side < 0.20:
+            continue
+        if start < 0 or end > img.shape[1]:
+            return None
+        neighbor = cv2.cvtColor(
+            img[bottom - 8 : bottom - 5, start:end], cv2.COLOR_RGB2HSV
+        )
+        if (cv2.inRange(neighbor, blue_min, blue_max) > 0).mean() <= 0.45:
+            return None
+    return False
 
 
 def selection_title_matches(img, room_type):

@@ -162,8 +162,9 @@ opencv-python-headless==4.11.0.86
     #   -r requirements.in
     #   ddddocr
     #   rapidocr
-orjson==3.10.18
+orjson==3.13.0
     # via
+    #   -r requirements.in
     #   langgraph-sdk
     #   langsmith
 ormsgpack==1.10.0
@@ -251,7 +252,7 @@ requests[socks]==2.34.2
     #   tiktoken
 requests-toolbelt==1.0.0
     # via langsmith
-rjieba==0.2.1
+rjieba==0.2.2
     # via -r requirements.in
 shapely==2.0.5
     # via rapidocr
