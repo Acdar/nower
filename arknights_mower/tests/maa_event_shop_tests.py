@@ -215,7 +215,7 @@ def test_real_daily_dispatch_switches_only_on_confirmed_finite_completion(
         "chain-stopped",
     ],
 )
-def test_shop_scan_exhaustion_controls_later_dispatch_without_switching_plan(
+def test_shop_scan_exhaustion_switches_plan_and_skips_later_redemption(
     scheduler, navigation, manager, monkeypatch, result
 ):
     setup_shop(scheduler)
@@ -275,11 +275,16 @@ def test_shop_scan_exhaustion_controls_later_dispatch_without_switching_plan(
 
     scheduler.MAA.running.side_effect = running
     scheduler.run_maa_event_shop(deadline)
-    assert manager.get_active_plan_key() == "活动"
+    completed = result in ("plugin-exhausted", "process-exhausted")
+    assert manager.get_active_plan_key() == ("常规" if completed else "活动")
+    if completed:
+        assert base_schedule.config.conf.maa_weekly_plan[0].stage == ["1-7"]
+        manager.set_active_plan("活动")
 
     scheduler.MAA.running.side_effect = None
     scheduler.run_maa_event_shop(deadline)
-    expected_runs = 1 if result in ("plugin-exhausted", "process-exhausted") else 2
+    assert manager.get_active_plan_key() == "活动"
+    expected_runs = 1 if completed else 2
     assert navigate.call_count == expected_runs
     assert scheduler.MAA.append_task.call_count == expected_runs
 
@@ -468,6 +473,7 @@ def test_authorized_shop_route_reads_selected_resources(
     [
         ("act46sre", 1795291200, (229, 826), (336, 827)),
         ("act55side", 1793487600, (1461, 255), None),
+        ("act56side", 1796166000, (968, 817), None),
     ],
 )
 @pytest.mark.parametrize("title,ready", [("关闭时间", True), ("活动首页", False)])
