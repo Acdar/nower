@@ -1,6 +1,6 @@
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, call
 
 import numpy as np
 import pytest
@@ -33,7 +33,14 @@ def test_native_potion_retains_threshold_and_expiry_recognition(
 
     assert solver.sanity_drain is not allowed
     if allowed:
-        solver.tap.assert_called_once_with((1635, 865))
+        solver.tap.assert_has_calls(
+            [
+                call((1742, 601), interval=0.3),
+                call((1084, 409), interval=0.3),
+                call((1635, 865), interval=2.5),
+            ]
+        )
+        assert solver.tap.call_count == 3
         solver._finish_batch.assert_not_called()
     else:
         solver.tap.assert_not_called()
@@ -76,7 +83,14 @@ def test_selected_date_accepts_any_potion_without_enabling_originite(
 
     assert solver.sanity_drain is not used
     if used:
-        solver.tap.assert_called_once_with((1635, 865))
+        solver.tap.assert_has_calls(
+            [
+                call((1742, 601), interval=0.3),
+                call((1084, 409), interval=0.3),
+                call((1635, 865), interval=2.5),
+            ]
+        )
+        assert solver.tap.call_count == 3
         solver._finish_batch.assert_not_called()
     else:
         solver.tap.assert_not_called()

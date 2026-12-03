@@ -122,9 +122,9 @@ def test_cap_ends_current_stage_after_one_confirmed_batch(native, monkeypatch):
     result, battle = run_native(native, monkeypatch)
     assert record.get_inventory_counts() == {"采购凭证": 22}
     assert result["stopped_by_inventory"]
-    assert result["executed_runs"] == 6
-    assert result["remaining_runs"] == 6
-    assert result["simulated_current_ap"] == 540
+    assert result["executed_runs"] == 10
+    assert result["remaining_runs"] == 2
+    assert result["simulated_current_ap"] == 420
     battle.assert_called_once()
     assert not native.active.is_set()
 
@@ -169,7 +169,7 @@ def test_unknown_settlement_stops_further_batches(native, monkeypatch):
     native.reader.return_value = None
     result, battle = run_native(native, monkeypatch)
     assert result["inventory_unconfirmed"]
-    assert result["executed_runs"] == 6
+    assert result["executed_runs"] == 10
     battle.assert_called_once()
     assert not native.active.is_set()
 

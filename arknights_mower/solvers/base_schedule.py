@@ -26930,10 +26930,13 @@ class BaseSchedulerSolver(
         ap_cost = self.mower_stage_ap_cost(stage)
         projection = None
         if threshold_control_failed:
-            target_total_runs = get_stage_drain_runs_total(
-                simulated_current_ap,
-                ap_cost,
-            )
+            if int(getattr(config.conf, "medicine_expire_days", 0) or 0) > 0:
+                target_total_runs = None
+            else:
+                target_total_runs = get_stage_drain_runs_total(
+                    simulated_current_ap,
+                    ap_cost,
+                )
         else:
             target_total_runs, projection = get_required_runs_total(
                 simulated_current_ap,
@@ -27182,6 +27185,7 @@ class BaseSchedulerSolver(
                     "executed_any": executed_any,
                     "should_break": False,
                     "annihilation_skipped": True,
+                    "potion_rejected": bool(result.get("potion_rejected", False)),
                 }
             if result["sanity_drain"] or result["stopped_by_deadline"]:
                 logger.debug(
@@ -27207,12 +27211,14 @@ class BaseSchedulerSolver(
                     "simulated_current_ap": simulated_current_ap,
                     "executed_any": executed_any,
                     "should_break": False,
+                    "potion_rejected": bool(result.get("potion_rejected", False)),
                 }
             if remaining_runs is None:
                 return {
                     "simulated_current_ap": simulated_current_ap,
                     "executed_any": executed_any,
                     "should_break": False,
+                    "potion_rejected": bool(result.get("potion_rejected", False)),
                 }
 
             next_remaining_runs = result["remaining_runs"]
@@ -27221,6 +27227,7 @@ class BaseSchedulerSolver(
                     "simulated_current_ap": simulated_current_ap,
                     "executed_any": executed_any,
                     "should_break": False,
+                    "potion_rejected": bool(result.get("potion_rejected", False)),
                 }
             if result["executed_runs"] <= 0:
                 logger.warning(
@@ -27233,6 +27240,7 @@ class BaseSchedulerSolver(
                     "simulated_current_ap": simulated_current_ap,
                     "executed_any": executed_any,
                     "should_break": False,
+                    "potion_rejected": bool(result.get("potion_rejected", False)),
                 }
 
             remaining_runs = next_remaining_runs

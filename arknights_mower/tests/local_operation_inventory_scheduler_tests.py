@@ -186,3 +186,60 @@ def test_initially_full_plan_clears_old_followup_and_continues_daily_tasks(
     player.assert_not_called()
     mission.return_value.run.assert_called_once()
     scheduler.device.exit.assert_not_called()
+
+
+def test_fallback_skips_unaffordable_stages_after_potion_rejection_but_runs_cheaper(
+    scheduler, monkeypatch
+):
+    conf = SimpleNamespace(
+        maa_gap=4,
+        medicine_expire_days=3,
+        medicine_use_all_date="",
+        maa_stage_inventory_enable=False,
+        maa_stage_limit_rules=[],
+        maa_stage_ratio_rules=[],
+        maa_weekly_plan=[
+            SimpleNamespace(stage=["DS-7", "DS-6", "1-7"], sanity_threshold=0)
+        ],
+    )
+    monkeypatch.setattr(base_schedule.config, "conf", conf)
+    monkeypatch.setattr(local_operation_execution.config, "conf", conf)
+    player = MagicMock()
+    player.return_value.get_first_available_snapshot.return_value = SimpleNamespace(
+        current_ap=98
+    )
+    monkeypatch.setattr(local_operation_execution, "PlayerInfoClient", player)
+    monkeypatch.setattr(local_operation_execution, "MissionSolver", MagicMock())
+    ap_costs = {"DS-7": 21, "DS-6": 21, "1-7": 6}
+    scheduler.mower_stage_ap_cost = MagicMock(side_effect=lambda stage: ap_costs[stage])
+    scheduler.clear_local_operation_followups = MagicMock()
+
+    def fake_stage_plan(excluded_stages=None, attempted_growth=None):
+        excluded = set(excluded_stages or ())
+        remaining = [s for s in ("DS-7", "DS-6", "1-7") if s not in excluded]
+        return (remaining[:1], None) if remaining else ([], None)
+
+    scheduler.mower_stage_plan = MagicMock(side_effect=fake_stage_plan)
+
+    def run_stage(**kwargs):
+        if kwargs["stage"] == "DS-7":
+            return {
+                "simulated_current_ap": 14,
+                "executed_any": True,
+                "should_break": False,
+                "potion_rejected": True,
+            }
+        return {
+            "simulated_current_ap": 2,
+            "executed_any": True,
+            "should_break": False,
+            "potion_rejected": False,
+        }
+
+    scheduler.run_local_operation_stage = MagicMock(side_effect=run_stage)
+    scheduler.mower_plan_solver()
+
+    assert [
+        call.kwargs["stage"]
+        for call in scheduler.run_local_operation_stage.call_args_list
+    ] == ["DS-7", "1-7"]

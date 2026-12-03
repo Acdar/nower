@@ -213,6 +213,7 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
 
                 attempted_stages = set()
                 attempted_growth = set()
+                potion_rejected = False
                 while True:
                     stages, growth = scheduler.mower_stage_plan(
                         excluded_stages=attempted_stages,
@@ -286,6 +287,11 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
                         simulated_current_ap is not None
                         and ap_cost is not None
                         and simulated_current_ap < ap_cost
+                        and not (
+                            threshold_control_failed
+                            and not potion_rejected
+                            and int(getattr(conf, "medicine_expire_days", 0) or 0) > 0
+                        )
                     ):
                         logger.info(
                             "估算剩余理智为 %s，不够打一次 %s（每次消耗 %s 理智），跳过这一关",
@@ -317,6 +323,9 @@ def run_local_operation(scheduler, one_time=False, *, manual=False):
                     )
                     simulated_current_ap = stage_run_result["simulated_current_ap"]
                     executed_any = executed_any or stage_run_result["executed_any"]
+                    potion_rejected = potion_rejected or bool(
+                        stage_run_result.get("potion_rejected", False)
+                    )
                     if stage_run_result.get("inventory_unconfirmed", False):
                         inventory_unconfirmed = True
                         scheduler.clear_local_operation_followups()
