@@ -45,14 +45,26 @@ def _templates(directory):
 def _slot_positions(image):
     # Standard 16:9 settlement: horizontal separators describe groups of
     # 138px item cells. Unsupported/moving/partly clipped rows are rejected.
-    line = np.max(image[636:638], axis=(0, 2)) > 45
-    if np.any(line[-5:]):
+    line_val = np.max(image[636:638], axis=(0, 2)).astype(np.int16)
+    above_val = np.max(image[632:634], axis=(0, 2)).astype(np.int16)
+    below_val = np.max(image[639:641], axis=(0, 2)).astype(np.int16)
+    contrast = line_val - np.maximum(above_val, below_val)
+    if np.any((line_val[-5:] >= 35) & (contrast[-5:] >= 12)):
         return None
+    line = (line_val >= 35) & (contrast >= 12)
     edges = np.diff(np.r_[False, line, False].astype(np.int8))
     spans = [
         (int(start), int(end))
         for start, end in zip(np.where(edges == 1)[0], np.where(edges == -1)[0])
         if end - start >= 8
+        and (
+            float(line_val[start:end].mean())
+            - max(
+                float(above_val[start:end].mean()),
+                float(below_val[start:end].mean()),
+            )
+            >= 12
+        )
     ]
     if not spans or abs(spans[0][0] - 67) > 3:
         return None
@@ -156,11 +168,13 @@ def read_operation_drops(image, stage_id=None):
         rapidocr.initialize_ocr()
     drops = {}
     for left in slots:
-        name = _read_icon(frame, left, templates)
-        if name is None:
-            return None
         quantity = _read_quantity(frame, left)
         if quantity is None:
             return None
+        name = _read_icon(frame, left, templates)
+        if name is None:
+            # Skip unbundled event tokens cleanly while still recording confirmed items;
+            # once upstream adds the token webp to ui/public/depot, _read_icon picks it up.
+            continue
         drops[name] = drops.get(name, 0) + quantity
-    return drops
+    return drops if drops else None

@@ -47,12 +47,34 @@ def test_real_settlement_slots(
     assert drops._read_quantity(image, left) == quantity
 
 
-def test_unknown_historical_event_token_rejects_entire_batch(ocr, monkeypatch):
+def test_unknown_event_token_is_skipped_while_confirmed_drops_are_kept(
+    ocr, monkeypatch
+):
     monkeypatch.setattr(drops.rapidocr, "engine", ocr)
     image = cv2.cvtColor(
-        cv2.resize(frame("go8_batch2"), (1920, 1080)), cv2.COLOR_BGR2RGB
+        cv2.resize(frame("go8_single"), (1920, 1080)), cv2.COLOR_BGR2RGB
     )
+    assert drops.read_operation_drops(image, "GO-8") == {"龙门币": 252, "凝胶": 1}
+
+    monkeypatch.setattr(drops, "_read_icon", lambda *args: None)
     assert drops.read_operation_drops(image, "GO-8") is None
+
+
+def test_portrait_vertical_highlight_does_not_break_separator_slots():
+    image = frame("go8_batch2")
+    image[630:645, 701:716] = 48
+    image[630:645, 763:776] = 48
+    image[630:645, 496:527] = 47
+    assert drops._slot_positions(image) == [67, 220, 358]
+
+
+def test_dark_background_separator_below_45_stays_continuous():
+    image = frame("go8_batch2")
+    image[630:636, 349:394] = 4
+    image[638:644, 349:394] = 4
+    image[636:638, 349:394] = 44
+    image[630:645, 600:640] = 40
+    assert drops._slot_positions(image) == [67, 220, 358]
 
 
 def test_batch_quantities_are_not_multiplied(monkeypatch):
