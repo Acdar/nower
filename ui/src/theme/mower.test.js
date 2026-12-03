@@ -151,6 +151,12 @@ describe.each(themes)('Mower %s theme', (_mode, naiveTheme, mowerTheme, cssVaria
     expect(mowerTheme.Tooltip.color).toBe(tooltip.color)
     expect(mowerTheme.Tooltip.textColor).toBe(tooltip.textColor)
     expect(mowerTheme.Tooltip.peers.Popover).toMatchObject(tooltip)
+    // 应用自己的悬停提示（HoverTips）读这几个变量，与 Naive UI 的提示外观一致。
+    expect(cssVariables).toMatchObject({
+      '--mower-tooltip': tooltip.color,
+      '--mower-tooltip-text': tooltip.textColor,
+      '--mower-tooltip-shadow': mowerTheme.Tooltip.boxShadow
+    })
   })
 
   it('keeps shadows for floating layers while in-page cards stay flat', () => {

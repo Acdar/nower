@@ -67,7 +67,7 @@ function createMowerTheme(palette) {
       siderColor: palette.sider,
       footerColor: palette.surface,
       headerBorderColor: 'transparent',
-      siderBorderColor: 'transparent',
+      siderBorderColor: palette.siderBorder,
       footerBorderColor: 'transparent'
     },
     Button: {
@@ -167,9 +167,9 @@ function createMowerTheme(palette) {
       buttonBorderRadiusSmall: '7px',
       buttonBorderRadiusMedium: '9px',
       buttonBorderRadiusLarge: '11px',
-      railColor: palette.controlPressed,
+      railColor: palette.switchRail,
       railColorActive: palette.accent,
-      buttonColor: palette.surfaceRaised,
+      buttonColor: palette.switchButton,
       buttonBoxShadow: 'none',
       boxShadowFocus: palette.focusShadow,
       textColor: palette.accentText
@@ -226,17 +226,22 @@ function createMowerTheme(palette) {
       color: palette.popover,
       dividerColor: palette.divider
     },
+    // 提示与应用自己的悬停提示（HoverTips）同一外观：黑底、圆角、紧凑内边距，不画箭头（见 mower.css）。
     Tooltip: {
-      borderRadius: corner(6),
-      boxShadow: palette.shadowSmall,
+      borderRadius: corner(8),
+      boxShadow: palette.tooltipShadow,
       color: palette.tooltip,
       textColor: palette.tooltipText,
+      padding: '6px 10px',
       peers: {
         Popover: {
-          borderRadius: corner(6),
-          boxShadow: palette.shadowSmall,
+          borderRadius: corner(8),
+          boxShadow: palette.tooltipShadow,
           color: palette.tooltip,
-          textColor: palette.tooltipText
+          textColor: palette.tooltipText,
+          fontSize: '13px',
+          padding: '6px 10px',
+          spaceArrow: '6px'
         }
       }
     },
@@ -377,8 +382,10 @@ export const mowerLightThemeOverrides = createMowerTheme({
   popover: '#ffffff',
   tooltip: 'rgba(42, 48, 60, 0.92)',
   tooltipText: '#f5f7fb',
+  tooltipShadow: '0 2px 6px rgba(42, 48, 60, 0.14), 0 8px 20px rgba(42, 48, 60, 0.12)',
   input: '#edf1f7',
   sider: '#eaeff6',
+  siderBorder: 'transparent',
   cardBlock: '#fafbfd',
   control: '#edf1f7',
   controlHover: '#e3e9f2',
@@ -410,6 +417,8 @@ export const mowerLightThemeOverrides = createMowerTheme({
   alertErrorIcon: '#c93850',
   focusShadow: '0 0 0 2px rgba(78, 100, 142, 0.24)',
   switchShadow: '0 1px 3px rgba(42, 48, 60, 0.14)',
+  switchRail: '#d8dfea',
+  switchButton: '#ffffff',
   shadowSmall:
     '0 1px 2px -2px rgba(42, 48, 60, .10), 0 3px 6px 0 rgba(42, 48, 60, .07), 0 5px 12px 4px rgba(42, 48, 60, .05)',
   shadowMedium:
@@ -451,8 +460,10 @@ export const mowerDarkThemeOverrides = createMowerTheme({
   popover: '#404659',
   tooltip: '#4a5268',
   tooltipText: '#eceff4',
+  tooltipShadow: '0 0 0 1px rgba(216, 222, 233, 0.12), 0 8px 20px rgba(18, 20, 28, 0.45)',
   input: 'rgba(236, 239, 244, 0.08)',
   sider: '#252834',
+  siderBorder: 'rgba(216, 222, 233, 0.08)',
   cardBlock: '#363b4c',
   control: 'rgba(236, 239, 244, 0.07)',
   controlHover: 'rgba(236, 239, 244, 0.11)',
@@ -484,6 +495,8 @@ export const mowerDarkThemeOverrides = createMowerTheme({
   alertErrorIcon: '#e28c96',
   focusShadow: '0 0 0 2px rgba(136, 192, 208, 0.24)',
   switchShadow: '0 1px 3px rgba(0, 0, 0, 0.28)',
+  switchRail: 'rgba(216, 222, 233, 0.22)',
+  switchButton: '#363b4c',
   shadowSmall:
     '0 1px 2px -2px rgba(18, 20, 28, .32), 0 3px 6px 0 rgba(18, 20, 28, .24), 0 5px 12px 4px rgba(18, 20, 28, .16)',
   shadowMedium:
@@ -518,7 +531,10 @@ function createMowerCssVariables(theme, defaults) {
     '--mower-error-text': theme.Tag.textColorError,
     '--mower-info': theme.common.infoColor,
     '--mower-info-block': theme.Tag.colorInfo,
-    '--mower-info-text': theme.Tag.textColorInfo
+    '--mower-info-text': theme.Tag.textColorInfo,
+    '--mower-tooltip': theme.Tooltip.color,
+    '--mower-tooltip-text': theme.Tooltip.textColor,
+    '--mower-tooltip-shadow': theme.Tooltip.boxShadow
   }
 }
 
