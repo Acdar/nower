@@ -57,7 +57,7 @@ def _write_inventory_files(tmp_dir, item_id, owned):
 
 
 class TestAutoScheduleReadsDb(unittest.TestCase):
-    """#83：auto_schedule_mastery_tasks 的计划集来自 DB，不读孤儿文件。"""
+    """auto_schedule_mastery_tasks 的计划集来自 DB，不读孤儿文件。"""
 
     def setUp(self):
         # 隔离 cultivate.json / skill_data.json：指向不存在的路径（读到走空分支）
@@ -77,7 +77,7 @@ class TestAutoScheduleReadsDb(unittest.TestCase):
         self.addCleanup(inventory.stop)
 
     def test_db_plan_scheduled_when_materials_sufficient(self):
-        # #111：带真实材料链跑正分支——库存 owned == count（ID 解析命中）→ scheduled。
+        # 带真实材料链跑正分支——库存 owned == count（ID 解析命中）→ scheduled。
         # 原空链时循环不执行、all_materials_sufficient 恒 True，库存 ID 解析/计数
         # 回归（owned 恒 0）逃逸测试。
         cultivate_path, skill_path = _write_inventory_files(
@@ -103,7 +103,7 @@ class TestAutoScheduleReadsDb(unittest.TestCase):
         self.assertEqual(result["skipped"], [])
 
     def test_db_plan_skipped_when_inventory_short(self):
-        # #111 对照：同材料链库存 owned < count → skipped（确保正分支不是恒 True）
+        # 对照：同材料链库存 owned < count → skipped（确保正分支不是恒 True）
         cultivate_path, skill_path = _write_inventory_files(
             self.tmp.name, "item_T3", 70
         )
@@ -191,6 +191,45 @@ class TestAutoScheduleReadsDb(unittest.TestCase):
         ):
             result = rec.auto_schedule_mastery_tasks()
         self.assertEqual(result, {"scheduled": [], "skipped": []})
+
+    def test_only_check_departure_for_unfinished_planned_skills(self):
+        planned = _recommendations("莫菲丝", 0, [])["operators"][0]
+        planned["recommendations"].extend(
+            _recommendations("莫菲丝", 1, [])["operators"][0]["recommendations"]
+        )
+        operators = [
+            _recommendations("酒神", 0, [])["operators"][0],
+            _recommendations("风丸", 0, [], current_level=1)["operators"][0],
+            planned,
+        ]
+        plans = [
+            _plan(id=1, char_id="莫菲丝", skill_index=0),
+            _plan(id=2, char_id="莫菲丝", skill_index=1),
+            _plan(id=3, char_id="风丸", skill_index=0, target_level=1),
+        ]
+        with (
+            patch("arknights_mower.utils.mastery_db.get_all_plans", return_value=plans),
+            patch(
+                "arknights_mower.utils.mastery_db.normalize_mastery_queue",
+                return_value=plans,
+            ),
+            patch.object(
+                rec,
+                "get_mastery_recommendations",
+                return_value={"has_data": True, "operators": operators},
+            ),
+            patch(
+                "arknights_mower.utils.mastery_support_data.trainee_schedule_conflict",
+                return_value=None,
+            ) as check_departure,
+        ):
+            result = rec.auto_schedule_mastery_tasks(inventory={})
+        check_departure.assert_called_once_with("莫菲丝")
+        self.assertEqual(
+            [(entry["name"], entry["skill_index"]) for entry in result["scheduled"]],
+            [("莫菲丝", 0), ("莫菲丝", 1)],
+        )
+        self.assertEqual(result["skipped"], [])
 
 
 if __name__ == "__main__":

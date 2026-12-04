@@ -17,8 +17,6 @@ A local repair that reveals an independent contract decision moves that decision
 
 ### Before Implementation
 
-New Python modules that emit application logs apply the [shared logger rule](../CODING_STANDARDS.md#shared-logger).
-
 Before changing production behavior, check relevant prior work within the affected scope:
 
 1. Locate the affected entry points, callers and governing behavior contract.
@@ -41,9 +39,10 @@ Extend the existing guarantee and its evidence when it covers the defect. New gu
 
 Use one primary workflow for each responsibility. Repository skills own repository policy; general skills supply techniques, not a second sequence of mandatory artifacts. Honor an explicitly requested general skill while applying repository contracts once.
 
-| Responsibility | Primary repository skill | General-skill relationship |
+| Responsibility | Primary repository skill | Scope and related workflows |
 | :--- | :--- | :--- |
 | Code review | [mower-code-review](skills/mower-code-review/SKILL.md) | Generic code-review may supply review technique; keep one comparison scope and one report. |
+| Add, change or review a remotely callable backend interface | [mower-api-auth](skills/mower-api-auth/SKILL.md) | Decide whether the Web UI token is required and verify the boundary. |
 | Session or PR delivery retrospective | [mower-retro](skills/mower-retro/SKILL.md) | Generic retro supplies retrospective technique; mower-retro owns original process evidence, project check reuse and read-only recommendations. |
 | Complexity assessment | [mower-find-simplifications](skills/mower-find-simplifications/SKILL.md) | Use diagnosis/design techniques as needed; findings do not automatically create a proposal. |
 | Guarantee and test design | [mower-define-invariant](skills/mower-define-invariant/SKILL.md) | Generic testing skills support observable behavior verification; reuse existing guarantees first. |
@@ -51,6 +50,8 @@ Use one primary workflow for each responsibility. Repository skills own reposito
 | Prose | [mower-prose-standard](skills/mower-prose-standard/SKILL.md) | General prose skills refine wording after placement, without adding records or invariants. |
 | Writing-session residue in existing text | [mower-trim-cot-leakage](skills/mower-trim-cot-leakage/SKILL.md) | The prose standard owns the repository vantage rule; this skill owns the audit and repair workflow. |
 | UI layout, surfaces and navigation | [mower-ui](skills/mower-ui/SKILL.md) | Generic frontend design skills supply technique; its references own Mower's UI conventions. |
+| RIIC knowledge, read-only plan checks and income simulation or image exchange | [mower-riic](skills/mower-riic/SKILL.md) | Use the workflow for the affected RIIC feature and its focused checks. |
+| Update game-version data and resources | [mower-version-update](skills/mower-version-update/SKILL.md) | Use official notices, game tables and the checks for affected resources. |
 | Record transition and pruning | [mower-archive-agent-notes](skills/mower-archive-agent-notes/SKILL.md) | Use for an actual lifecycle change or a record audit; documentation merges can retain state. |
 | Outgoing checks before a push | [mower-pre-push-checks](skills/mower-pre-push-checks/SKILL.md) | Generic verification skills supply technique; this skill maps changed surfaces to project checks and CI jobs. |
 | Commit writing | [mower-commit](skills/mower-commit/SKILL.md) | mower-commit owns the commit workflow and shared Chinese title rules; mower-pr reads those rules for PR titles. |
@@ -77,7 +78,7 @@ For documentation or governance changes, run:
 python scripts/verify_governance.py --quick --base <comparison-commit>
 ```
 
-`--quick` scans Avoid terms only in files changed since the comparison commit and widens to every file when the glossary, preserved sources or the scanner change; the other checks always cover the repository. Omit `--quick` for a full local run; CI always runs in full. After adding, renaming or redescribing a skill, regenerate its Claude Code entry with `python scripts/verify_agent_instructions.py --write`.
+`--quick` scans Avoid terms and issue numbers only in files changed since the comparison commit and widens to every file when the glossary, preserved sources or the scanner change; the other checks always cover the repository. Omit `--quick` for a full local run; CI always runs in full. After adding, renaming or redescribing a skill, regenerate its Claude Code entry with `python scripts/verify_agent_instructions.py --write`.
 
 When governance scripts change, also run their focused suite:
 

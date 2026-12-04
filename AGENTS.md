@@ -25,7 +25,9 @@ Select the necessary workflow in [Agent Workflow](.agents/AGENTS.md#1-task-selec
 
 When creating or updating a PR title or body, you must use [mower-pr](.agents/skills/mower-pr/SKILL.md). Before pushing or claiming that checks pass, select the outgoing checks with [mower-pre-push-checks](.agents/skills/mower-pre-push-checks/SKILL.md).
 
-Before writing or reviewing formal project text, read [mower-prose-standard](.agents/skills/mower-prose-standard/SKILL.md) and the affected bilingual glossary entries. Reuse them within the task; reload after a source-version or writing-scope change.
+Before writing or reviewing formal text, read [mower-prose-standard](.agents/skills/mower-prose-standard/SKILL.md) and the relevant bilingual glossary entries. Reuse them until the source version or writing scope changes.
+
+Before delivering documentation changes, apply the [mower-trim-cot-leakage test](.agents/skills/mower-trim-cot-leakage/SKILL.md#the-test) to added or rewritten passages in context and fix confirmed findings.
 
 Before adding a decision record, apply [record ownership](.agents/notes/AGENTS.md#1-record-ownership). Complete [concept-impact review](CODING_STANDARDS.md#concept-impact-review); stable domain concepts require no glossary edit.
 
@@ -33,7 +35,7 @@ Before adding a decision record, apply [record ownership](.agents/notes/AGENTS.m
 
 1. **Targeted Testing Only**: Execute only focused unit tests (e.g., `pytest arknights_mower/tests/device_session_tests.py`). Never run full integration suites against live devices.
 2. **Controlled Language**: Use the [Arknights Mower Domain Glossary](CONTEXT.md) ([中文](CONTEXT.zh.md)) for domain definitions, document names and development/documentation language. Apply its formal-prose and preserved-source rules through the shared prose skill.
-3. **Zero Issue Numbers**: Agent-authored commits, code, docstrings and markdown must not introduce `#xxx` issue tracker references. Preserve GitHub-generated PR references in default merge messages; follow [PR merge defaults](.agents/skills/mower-commit/SKILL.md#pr-merge).
+3. **Zero Issue Numbers**: Agent-authored commits, code, docstrings, markdown and file names must not introduce `#xxx` issue tracker references; the governance check rejects them in comments, docstrings and Markdown. Preserve GitHub-generated PR references in default merge messages; follow [PR merge defaults](.agents/skills/mower-commit/SKILL.md#pr-merge).
 4. **No Central Index**: Decentralize decision records via direct relative links; never maintain centralized note index tables.
 5. **User Approval for Glossary Changes**: Before creating or editing `CONTEXT.md` or `CONTEXT.zh.md`, show the user the exact proposed wording or diff and explain its meaning and purpose in plain language. Write only after the user explicitly approves those changes; an existing explicit approval for the same changes remains valid. General implementation requests, sub-agent reviews, and automated checks do not constitute glossary approval. This requirement also applies to concept-impact review and glossary synchronization instructions in subtree contracts and skills.
 6. **Software Update Cache**: Follow the [update cache storage contract](docs/subsystems/software-update.md#15-update-cache-storage) for software update state and temporary workspaces.

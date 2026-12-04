@@ -684,7 +684,7 @@ describe('log page', () => {
           h('div', slots.default?.())
     }
     for (const name of [
-      'NImage',
+      'ScreenshotPreviewImage',
       'NTable',
       'NButton',
       'NIcon',
