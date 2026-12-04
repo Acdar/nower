@@ -19,14 +19,14 @@
   --settings-control-width: 22rem;
   --settings-number-width: 11rem;
   --settings-accent-ring: color-mix(in srgb, var(--mower-primary) 28%, transparent);
-  --settings-backdrop: var(--window-shell-content-surface, #fff);
+  --settings-backdrop: var(--window-shell-content-surface, var(--mower-page, #f5f7fb));
   min-width: 0;
   color: var(--mower-text);
 }
 
 .provider--dark .settings-shell,
 .provider--dark .settings-page {
-  --settings-backdrop: var(--window-shell-content-surface, rgb(16, 16, 20));
+  --settings-backdrop: var(--window-shell-content-surface, var(--mower-page, #2b2e3b));
 }
 
 /* ---------- 分类内容：分组自上而下排列，间距一致 ---------- */

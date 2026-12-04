@@ -508,6 +508,7 @@ function createMowerCssVariables(theme, defaults) {
     '--mower-text': theme.common.textColorBase ?? defaults.textColorBase,
     '--mower-text-muted': theme.common.textColor3 ?? defaults.textColor3,
     '--mower-border': theme.common.borderColor,
+    '--mower-page': theme.common.bodyColor,
     '--mower-surface': theme.common.cardColor,
     '--mower-sidebar-surface': theme.Layout.siderColor,
     '--mower-shadow-surface': 'none',

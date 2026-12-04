@@ -171,6 +171,7 @@ describe.each(themes)('Mower %s theme', (_mode, naiveTheme, mowerTheme, cssVaria
     expect(cssVariables).toMatchObject({
       '--mower-text': mowerTheme.common.textColorBase,
       '--mower-text-muted': mowerTheme.common.textColor3,
+      '--mower-page': mowerTheme.common.bodyColor,
       '--mower-surface': mowerTheme.common.cardColor,
       '--mower-shadow-surface': 'none',
       '--mower-shadow-control': 'none',
