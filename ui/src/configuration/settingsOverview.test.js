@@ -174,4 +174,36 @@ describe('settings overview', () => {
       sectionSummary('mower-updates', current, direct, { resourceVersion: '25-11-27' }).lines
     ).toEqual(['资源 25-11-27'])
   })
+
+  it('suppresses the mail-disabled summary when Server酱 is enabled and checks SENDKEY', () => {
+    const pushReady = config({
+      mail_enable: false,
+      notification_level: 'ERROR',
+      server_push_enable: true,
+      server_push_notification_level: 'INFO',
+      sendKey: 'SCT-key'
+    })
+    expect(sectionSummary('mower-notifications', pushReady, direct)).toEqual({
+      tone: 'ok',
+      lines: ['Server酱推送已开启', '接收全部通知']
+    })
+    expect(settingsAttention(pushReady, direct)).toEqual([])
+
+    const pushMissingKey = config({
+      mail_enable: false,
+      server_push_enable: true,
+      sendKey: ''
+    })
+    expect(sectionSummary('mower-notifications', pushMissingKey, direct)).toEqual({
+      tone: 'attention',
+      lines: ['Server酱 SENDKEY 还没有填写']
+    })
+    expect(settingsAttention(pushMissingKey, direct)).toEqual([
+      {
+        section: 'mower-notifications',
+        text: '已开启 Server酱推送，但 SENDKEY 还没有填写，通知发不出去。',
+        action: { label: '填写 SENDKEY', to: '/settings/notifications#serverjang' }
+      }
+    ])
+  })
 })

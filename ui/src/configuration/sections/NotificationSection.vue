@@ -8,6 +8,6 @@ import ServerJang from '@/components/ServerJang.vue'
 <template>
   <div class="settings-stack">
     <EmailSettings />
-    <div id="serverjang"><ServerJang /></div>
+    <ServerJang />
   </div>
 </template>

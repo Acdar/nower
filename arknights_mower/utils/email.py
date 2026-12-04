@@ -201,6 +201,14 @@ def render_notification(
     )
 
 
+def _level_allowed(threshold: str, level: str) -> bool:
+    if threshold == "WARNING" and level == "INFO":
+        return False
+    if threshold == "ERROR" and level != "ERROR":
+        return False
+    return True
+
+
 def send_message(
     body="",
     subject="",
@@ -227,18 +235,26 @@ def send_message(
     if level == "ERROR":
         detail = f"{subject}：{body}" if subject and body else subject or body
         logger.error("%s", detail, extra={"archive_screenshots": archive_screenshots})
-    notification_level = getattr(conf, "notification_level", "INFO")
-    if notification_level == "WARNING" and level == "INFO":
-        return
-    if notification_level == "ERROR" and level != "ERROR":
+    mail_level = getattr(conf, "notification_level", "INFO")
+    push_level = getattr(conf, "server_push_notification_level", mail_level)
+    mail_should_send = bool(getattr(conf, "mail_enable", False)) and _level_allowed(
+        mail_level, level
+    )
+    push_should_send = bool(
+        getattr(conf, "server_push_enable", False)
+    ) and _level_allowed(push_level, level)
+    if not mail_should_send and not push_should_send:
         return
     if subject == "":
         subject = body.split("\n")[0].strip()
     title = subject
-    subject = getattr(conf, "mail_subject", "") + title
+    mail_subject = getattr(conf, "mail_subject", "") + title
+    push_subject = (
+        getattr(conf, "server_push_subject", getattr(conf, "mail_subject", "")) + title
+    )
 
     email = None
-    if getattr(conf, "mail_enable", False):
+    if mail_should_send:
         inline_image, screenshot_time = None, None
         if (
             getattr(conf, "mail_attach_error_screenshot", False)
@@ -259,12 +275,12 @@ def send_message(
         )
         email = Email(
             rendered,
-            subject,
+            mail_subject,
             attach_image,
             inline_image=inline_image,
             configuration=conf,
         )
-    if getattr(conf, "server_push_enable", False):
+    if push_should_send:
 
         def send_pushdeer_sync():
             send_key = getattr(conf, "sendKey", "")
@@ -279,7 +295,7 @@ def send_message(
                 response = requests.post(
                     url,
                     json={
-                        "text": subject,
+                        "text": push_subject,
                         "desp": push_body,
                     },
                 ).json()

@@ -1,12 +1,17 @@
 <script setup>
-import { useConfigStore } from '@/stores/config'
-import { storeToRefs } from 'pinia'
 import { inject, ref } from 'vue'
+import { storeToRefs } from 'pinia'
+import { useConfigStore } from '@/stores/config'
+import SettingsChoice from '@/components/SettingsChoice.vue'
+import SettingsGroup from '@/configuration/kit/SettingsGroup.vue'
+import SettingsRow from '@/configuration/kit/SettingsRow.vue'
 
+// Server酱推送通知：与邮件提醒独立配置启用开关、通知等级、SENDKEY 与标题前缀，随时可发测试通知。
 const store = useConfigStore()
 const axios = inject('axios')
 
-const { server_push_enable, sendKey } = storeToRefs(store)
+const { server_push_enable, sendKey, server_push_notification_level, server_push_subject } =
+  storeToRefs(store)
 
 const test_result = ref('')
 const testing = ref(false)
@@ -29,128 +34,84 @@ async function test_push() {
     testing.value = false
   }
 }
+
+const levels = [
+  { label: '全部', value: 'INFO' },
+  { label: '警告和错误', value: 'WARNING' },
+  { label: '仅错误', value: 'ERROR' }
+]
+const levelDescriptions = {
+  INFO: '基建报告、公招汇总和 MAA 作战掉落汇总，以及所有警告和错误。',
+  WARNING: '公招出现稀有标签、月卡即将到期、贸易站漏单等警告，以及所有错误。',
+  ERROR: '只在 Mower 启动失败、专精训练安排失败、MAA 调用出错等错误时发送。'
+}
 </script>
 
 <template>
-  <n-card
-    title="Server酱推送通知"
-    class="serverjang-settings"
-    data-settings-keywords="Server酱 SENDKEY 推送 key 微信 通知 测试通知"
-  >
-    <div class="serverjang-enable-row" data-settings-label="启用 Server酱推送">
-      <div class="serverjang-enable-copy">
-        <span>启用 Server酱推送</span>
-        <p>通过 Server酱接收任务汇总和异常提醒。该功能仍在建设中。</p>
-      </div>
+  <SettingsGroup anchor="serverjang" title="Server酱推送通知" class="serverjang-settings">
+    <SettingsRow label="启用 Server酱推送" description="通过 Server酱接收任务汇总和异常提醒。">
       <n-switch v-model:value="server_push_enable" aria-label="启用 Server酱推送" />
-    </div>
-    <n-form class="settings-form-stacked" label-placement="top" :show-feedback="false">
-      <n-form-item label="SENDKEY">
-        <template #label>
-          <span class="serverjang-field-label">
-            SENDKEY
-            <help-text label="查看 Server酱 SENDKEY 获取方法">
-              什么是 Server酱？参考：
-              <n-button text tag="a" href="https://sct.ftqq.com" target="_blank" type="primary">
-                https://sct.ftqq.com
-              </n-button>
-            </help-text>
-          </span>
-        </template>
-        <n-input
-          v-model:value="sendKey"
-          type="password"
-          show-password-on="click"
-          placeholder="填写 Server酱推送 key"
-          autocomplete="off"
-          :input-props="{ 'aria-label': 'SENDKEY', spellcheck: false }"
-        />
-      </n-form-item>
-    </n-form>
-    <template v-if="server_push_enable">
-      <div class="serverjang-test" data-settings-label="发送测试通知">
-        <div class="serverjang-test-copy">
-          <span>检查推送配置</span>
-          <p>发送一条测试通知，确认 Server酱能够收到消息。</p>
-        </div>
-        <n-button :loading="testing" :disabled="testing" @click="test_push">发送测试通知</n-button>
-      </div>
-      <p
-        v-if="test_result"
-        class="serverjang-test-result"
-        :class="{ 'is-error': test_error }"
-        role="status"
-      >
-        {{ test_result }}
-      </p>
-    </template>
-  </n-card>
+    </SettingsRow>
+    <SettingsRow
+      label="通知等级"
+      :description="levelDescriptions[server_push_notification_level] ?? ''"
+    >
+      <SettingsChoice
+        :value="server_push_notification_level"
+        :options="levels"
+        label="Server酱通知等级"
+        @update:value="server_push_notification_level = $event"
+      />
+    </SettingsRow>
+    <SettingsRow label="SENDKEY">
+      <template #label>
+        <span class="serverjang-field-label">
+          SENDKEY
+          <help-text label="查看 Server酱 SENDKEY 获取方法">
+            什么是 Server酱？参考：
+            <n-button text tag="a" href="https://sct.ftqq.com" target="_blank" type="primary">
+              https://sct.ftqq.com
+            </n-button>
+          </help-text>
+        </span>
+      </template>
+      <n-input
+        v-model:value="sendKey"
+        type="password"
+        show-password-on="click"
+        placeholder="填写 Server酱推送 key"
+        :input-props="{ 'aria-label': 'SENDKEY', autocomplete: 'off', spellcheck: false }"
+      />
+    </SettingsRow>
+    <SettingsRow label="标题前缀" description="写在推送标题开头，用来区分多个 Mower 发出的通知。">
+      <n-input
+        v-model:value="server_push_subject"
+        placeholder="例如 [主号]"
+        :input-props="{ 'aria-label': 'Server酱标题前缀' }"
+      />
+    </SettingsRow>
+    <SettingsRow
+      label="发送测试通知"
+      description="发送一条测试通知，确认 Server酱能够收到消息；没有开启推送时也可以测试。"
+    >
+      <n-button :loading="testing" :disabled="testing" @click="test_push">发送测试通知</n-button>
+      <template v-if="test_result" #extra>
+        <p class="settings-output" :class="{ 'settings-output--error': test_error }" role="status">
+          {{ test_result }}
+        </p>
+      </template>
+    </SettingsRow>
+  </SettingsGroup>
 </template>
 
 <style scoped>
 .serverjang-settings {
-  container: serverjang-settings / inline-size;
-}
-
-.serverjang-enable-row,
-.serverjang-test {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.serverjang-enable-row {
-  padding-bottom: 20px;
-  margin-bottom: 20px;
-  border-bottom: 1px solid var(--settings-card-border, var(--mower-border));
-}
-
-.serverjang-enable-copy,
-.serverjang-test-copy {
-  flex: 1 1 220px;
   min-width: 0;
-}
-
-.serverjang-enable-copy > span,
-.serverjang-test-copy > span {
-  font-size: 14px;
-}
-
-.serverjang-enable-copy p,
-.serverjang-test-copy p {
-  margin: 4px 0 0;
-  color: var(--mower-text-muted);
-  font-size: 12px;
-  line-height: 1.65;
-  overflow-wrap: anywhere;
 }
 
 .serverjang-field-label {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-}
-
-.serverjang-test {
-  margin-top: 24px;
-  padding-top: 24px;
-  border-top: 1px solid var(--settings-card-border, var(--mower-border));
-}
-
-.serverjang-test-result {
-  margin: 16px 0 0;
-  padding: 12px 14px;
-  border-radius: 8px;
-  background: var(--mower-control-surface);
-  font-size: 13px;
-  line-height: 1.65;
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-
-.serverjang-test-result.is-error {
-  color: var(--mower-error);
 }
 </style>

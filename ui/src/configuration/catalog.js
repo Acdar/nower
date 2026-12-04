@@ -415,7 +415,7 @@ const sectionDefinitions = [
     group: 'reach',
     title: '通知',
     shortcutTitle: '通知设置',
-    description: '不在电脑前时，用邮件了解 Mower 做了什么、哪里出了问题。',
+    description: '不在电脑前时，用邮件或 Server酱了解 Mower 做了什么、哪里出了问题。',
     keywords: '通知 提醒',
     anchors: [
       {
@@ -452,8 +452,14 @@ const sectionDefinitions = [
       {
         id: 'serverjang',
         title: 'Server酱推送通知',
-        rows: ['启用 Server酱推送', 'SENDKEY', '发送测试通知'],
-        keywords: 'Server酱 SENDKEY 推送 微信 通知 测试通知'
+        rows: [
+          '启用 Server酱推送',
+          { label: '通知等级', keywords: 'INFO WARNING ERROR' },
+          'SENDKEY',
+          '标题前缀',
+          '发送测试通知'
+        ],
+        keywords: 'Server酱 SENDKEY 推送 微信 通知 通知等级 标题前缀 INFO WARNING ERROR 测试通知'
       }
     ]
   },

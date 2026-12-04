@@ -37,6 +37,10 @@ function mailIncomplete(config) {
   return Boolean(config.custom_smtp_server?.enable && !text(config.custom_smtp_server?.server))
 }
 
+function serverPushIncomplete(config) {
+  return Boolean(config.server_push_enable && !text(config.sendKey))
+}
+
 function sklandAttention(config, context) {
   return ['skland', 'depot'].flatMap((taskId) => {
     const task = findTask(taskId)
@@ -75,6 +79,15 @@ export function settingsAttention(config, context = {}) {
       section: 'mower-notifications',
       text: '已开启邮件提醒，但发件邮箱还没有填写完整，提醒发不出去。',
       action: { label: '完善邮箱', to: settingsAnchorLocation('mower-notifications', 'sender') }
+    })
+  if (serverPushIncomplete(config))
+    items.push({
+      section: 'mower-notifications',
+      text: '已开启 Server酱推送，但 SENDKEY 还没有填写，通知发不出去。',
+      action: {
+        label: '填写 SENDKEY',
+        to: settingsAnchorLocation('mower-notifications', 'serverjang')
+      }
     })
   return items
 }
@@ -176,9 +189,26 @@ function runSummary(config, context) {
 }
 
 function notificationSummary(config) {
-  if (!config.mail_enable) return { tone: 'off', lines: ['邮件提醒未开启'] }
+  const mailOn = Boolean(config.mail_enable)
+  const pushOn = Boolean(config.server_push_enable)
+  if (!mailOn && !pushOn) return { tone: 'off', lines: ['邮件提醒未开启'] }
   if (mailIncomplete(config)) return { tone: 'attention', lines: ['发件邮箱还没有填写完整'] }
+  if (serverPushIncomplete(config))
+    return { tone: 'attention', lines: ['Server酱 SENDKEY 还没有填写'] }
   const count = recipients(config).length
+  if (mailOn && pushOn) {
+    return {
+      tone: 'ok',
+      lines: [count ? `邮件发送给 ${count} 位收件人` : '邮件发送到发件邮箱', 'Server酱推送已开启']
+    }
+  }
+  if (pushOn) {
+    const pushLevel = config.server_push_notification_level ?? config.notification_level
+    return {
+      tone: 'ok',
+      lines: ['Server酱推送已开启', levelLabels[pushLevel] || '']
+    }
+  }
   return {
     tone: 'ok',
     lines: [

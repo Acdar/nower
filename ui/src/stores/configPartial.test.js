@@ -7,6 +7,7 @@ import axios from 'axios'
 import { useConfigStore } from './config'
 import { startPhysicalPreparation } from '@/utils/deviceSettings'
 import Email from '@/components/Email.vue'
+import ServerJang from '@/components/ServerJang.vue'
 import ChatBotSetting from '@/components/ChatBotSetting.vue'
 
 vi.mock('axios', () => ({ default: { get: vi.fn(), post: vi.fn(), patch: vi.fn() } }))
@@ -263,15 +264,45 @@ describe('partial configuration saves', () => {
     }
   )
 
-  it('reminds below the sender that email notifications are still off', async () => {
-    const context = await setup({ custom_smtp_server: { enable: false }, mail_enable: false })
+  it('reminds below the sender that email notifications are still off unless either channel is enabled', async () => {
+    const context = await setup({
+      custom_smtp_server: { enable: false },
+      mail_enable: false,
+      server_push_enable: false
+    })
     const off = await renderSettings(Email, context)
     expect(off).toContain('邮件提醒尚未开启，Mower 不会发送提醒邮件。')
     expect(off.indexOf('邮件提醒尚未开启')).toBeGreaterThan(off.indexOf('发送测试邮件'))
     expect(off).toContain('开启邮件提醒')
+
     store.mail_enable = true
-    const on = await renderSettings(Email, context)
-    expect(on).not.toContain('邮件提醒尚未开启')
+    const mailOn = await renderSettings(Email, context)
+    expect(mailOn).not.toContain('邮件提醒尚未开启')
+
+    store.mail_enable = false
+    store.server_push_enable = true
+    const pushOn = await renderSettings(Email, context)
+    expect(pushOn).not.toContain('邮件提醒尚未开启')
+  })
+
+  it('shows independent notification level and subject prefix controls for Server酱', async () => {
+    const context = await setup({
+      notification_level: 'ERROR',
+      mail_subject: '[邮件]',
+      server_push_enable: true,
+      server_push_notification_level: 'WARNING',
+      server_push_subject: '[微信]',
+      sendKey: 'SCT-key'
+    })
+    const html = await renderSettings(ServerJang, context)
+    expect(selectedChoices(html)).toEqual(['警告和错误'])
+    expect(rowDescriptions(html)).toContain(
+      '公招出现稀有标签、月卡即将到期、贸易站漏单等警告，以及所有错误。'
+    )
+    expect(html).toContain('[微信]')
+    expect(store.server_push_notification_level).toBe('WARNING')
+    expect(store.server_push_subject).toBe('[微信]')
+    expect(axios.patch).not.toHaveBeenCalled()
   })
 
   it('explains the notification level in the row on mobile without a hover hint', async () => {

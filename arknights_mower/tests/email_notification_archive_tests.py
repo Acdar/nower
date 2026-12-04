@@ -127,3 +127,73 @@ def test_archive_request_precedes_mail_construction_failure(monkeypatch, notific
         email.send_message("故障现场", level="ERROR", archive_screenshots=True)
     notification.store.mark_error.assert_called_once()
     notification.thread.assert_not_called()
+
+
+def test_server_push_uses_independent_level_and_subject_when_mail_is_disabled(
+    monkeypatch, notification
+):
+    post = MagicMock()
+    post.return_value.json.return_value = {"code": 0}
+    monkeypatch.setattr(email.requests, "post", post)
+    monkeypatch.setattr(
+        email.config,
+        "conf",
+        SimpleNamespace(
+            mail_enable=False,
+            notification_level="ERROR",
+            mail_subject="[邮件]",
+            server_push_enable=True,
+            server_push_notification_level="INFO",
+            server_push_subject="[推送]",
+            sendKey="SCT-key",
+        ),
+    )
+
+    email.send_message("基建报告内容", subject="基报", level="INFO")
+
+    notification.transport.assert_not_called()
+    notification.thread.assert_called_once()
+    target = notification.thread.call_args.kwargs["target"]
+    target()
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"]["text"] == "[推送]基报"
+
+
+def test_mail_and_server_push_filter_levels_independently(monkeypatch, notification):
+    post = MagicMock()
+    post.return_value.json.return_value = {"code": 0}
+    monkeypatch.setattr(email.requests, "post", post)
+    monkeypatch.setattr(
+        email.config,
+        "conf",
+        SimpleNamespace(
+            mail_enable=True,
+            notification_level="INFO",
+            mail_subject="[邮件]",
+            server_push_enable=True,
+            server_push_notification_level="ERROR",
+            server_push_subject="[推送]",
+            sendKey="SCT-key",
+        ),
+    )
+
+    email.send_message("普通任务汇总", subject="汇总", level="INFO")
+    notification.transport.assert_called_once()
+    assert notification.transport.call_args.args[1] == "[邮件]汇总"
+    assert notification.thread.call_count == 1
+
+    notification.transport.reset_mock()
+    notification.thread.reset_mock()
+
+    email.send_message("训练失败", subject="异常", level="ERROR")
+    notification.transport.assert_called_once()
+    assert notification.transport.call_args.args[1] == "[邮件]异常"
+    assert notification.thread.call_count == 2
+    push_threads = [
+        call.kwargs["target"]
+        for call in notification.thread.call_args_list
+        if call.kwargs["target"].__name__ == "send_pushdeer_sync"
+    ]
+    assert len(push_threads) == 1
+    push_threads[0]()
+    assert post.call_args.kwargs["json"]["text"] == "[推送]异常"

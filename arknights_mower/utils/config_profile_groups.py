@@ -31,7 +31,7 @@ CONF_GROUPS = {
     ),
     "accounts": {"skland_info"},
     "notifications": set(
-        "account custom_smtp_server mail_attach_error_screenshot mail_enable mail_subject notification_level pass_code recipient timezone_offset".split()
+        "account custom_smtp_server mail_attach_error_screenshot mail_enable mail_subject notification_level pass_code recipient sendKey server_push_enable server_push_notification_level server_push_subject timezone_offset".split()
     ),
     "assistant": set(
         "ai_api_protocol ai_base_url ai_context_tokens ai_custom_key ai_deepseek_context_tokens "
@@ -99,7 +99,12 @@ _DEFINITIONS = (
     ("排班", "normal_plan", "正常排班", "正常主表、副表、房间与排班规则"),
     ("排班", "rescue_plan", "救急排班", "自动救急开关、救急主表与副表"),
     ("Mower 设置", "accounts", "森空岛账号与同步", "森空岛账号与一图流同步配置"),
-    ("Mower 设置", "notifications", "邮件通知", "发信账号、收件人、邮件服务及通知规则"),
+    (
+        "Mower 设置",
+        "notifications",
+        "邮件通知",
+        "发信账号、收件人、邮件服务、Server酱推送及通知规则",
+    ),
     ("Mower 设置", "assistant", "AI 模型服务", "AI 服务地址、模型与密钥"),
     (
         "Mower 设置",

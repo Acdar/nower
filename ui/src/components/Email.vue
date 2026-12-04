@@ -20,6 +20,7 @@ const test_error = ref(false)
 
 const {
   mail_enable,
+  server_push_enable,
   mail_attach_error_screenshot,
   account,
   pass_code,
@@ -180,8 +181,12 @@ const encryptionOptions = [
         </template>
       </SettingsRow>
     </SettingsGroup>
-    <!-- 填好发件邮箱、收到测试邮件后容易漏开最上面的总开关：没有开启时在测试邮件下方提醒并可直接开启。 -->
-    <SettingsNote v-if="!mail_enable" type="warning" class="email-disabled-note">
+    <!-- 邮件和 Server酱都未开启时在测试邮件下方提醒，其中一个已开启则不再提示。 -->
+    <SettingsNote
+      v-if="!mail_enable && !server_push_enable"
+      type="warning"
+      class="email-disabled-note"
+    >
       邮件提醒尚未开启，Mower 不会发送提醒邮件。
       <template #action>
         <n-button text type="primary" @click="mail_enable = true">开启邮件提醒</n-button>

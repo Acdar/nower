@@ -150,6 +150,10 @@ class EmailPart(ConfModel):
     "Server酱推送通知"
     sendKey: str = ""
     "Server酱的SENDKEY"
+    server_push_notification_level: str = "INFO"
+    "Server酱通知等级"
+    server_push_subject: str = "[Mower通知]"
+    "Server酱标题前缀"
 
 
 class ExtraPart(ConfModel):

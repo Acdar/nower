@@ -75,6 +75,8 @@ export const useConfigStore = defineStore('config', () => {
   const mail_enable = ref(false)
   const server_push_enable = ref(false) // Server酱通知开关
   const sendKey = ref('') // Server酱Key值
+  const server_push_notification_level = ref('INFO')
+  const server_push_subject = ref('[Mower通知]')
   const pushplus = ref({})
   const mail_attach_error_screenshot = ref(false)
   const account = ref('')
@@ -681,9 +683,13 @@ export const useConfigStore = defineStore('config', () => {
       screenshot_interval.value =
         response.data.screenshot_interval ?? fallbackProfile.screenshotInterval
       // 新增：加载Server酱的配置
-    server_push_enable.value = response.data.server_push_enable != 0
-    sendKey.value = response.data.sendKey
-    mail_subject.value = response.data.mail_subject
+      server_push_enable.value = response.data.server_push_enable != 0
+      sendKey.value = response.data.sendKey
+      server_push_notification_level.value =
+        response.data.server_push_notification_level ?? response.data.notification_level ?? 'INFO'
+      server_push_subject.value =
+        response.data.server_push_subject ?? response.data.mail_subject ?? '[Mower通知]'
+      mail_subject.value = response.data.mail_subject
       skland_enable.value = response.data.skland_enable != 0
       ai_key.value = response.data.ai_key
       ai_custom_key.value = response.data.ai_custom_key || ''
@@ -834,6 +840,8 @@ export const useConfigStore = defineStore('config', () => {
       // 新增：Server酱的配置
       server_push_enable: server_push_enable.value ? 1 : 0,
       sendKey: sendKey.value,
+      server_push_notification_level: server_push_notification_level.value,
+      server_push_subject: server_push_subject.value,
       ap_fallback: ap_fallback.value,
       maa_weekly_plan_active: maa_weekly_plan_active.value,
       maa_stage_inventory_enable: maa_stage_inventory_enable.value,
@@ -1251,6 +1259,8 @@ export const useConfigStore = defineStore('config', () => {
     maa_stage_ratio_rules,
     server_push_enable,
     sendKey,
+    server_push_notification_level,
+    server_push_subject,
     mail_enable,
     mail_attach_error_screenshot,
     account,
