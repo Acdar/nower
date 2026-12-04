@@ -132,6 +132,9 @@ it('shares colors across main and backup tables independently of the selected ta
   Object.assign(store.backup_plans[1].plan.contact.plans[0], { agent: '讯使', group: '甲' })
   const colors = { ...store.group_colors }
   expect(new Set([colors.甲, colors.乙, colors.丙]).size).toBe(3)
+  expect(colors.甲).toMatch(/^#[0-9a-f]{6}$/i)
+  expect(colors.乙).toMatch(/^#[0-9a-f]{6}$/i)
+  expect(colors.丙).toMatch(/^#[0-9a-f]{6}$/i)
   expect(colors['']).toBe('transparent')
   for (const selected of ['main', 0, 1, 'main']) {
     store.sub_plan = selected
@@ -142,7 +145,9 @@ it('shares colors across main and backup tables independently of the selected ta
   expect(store.groups).toEqual(['丙', '乙'])
   store.backup_plans[1].plan.contact.plans[0].group = '丁'
   expect(store.group_colors).toHaveProperty('丁')
-  expect(store.group_colors).toHaveProperty('甲')
+  expect(store.group_colors.甲).toBe(colors.甲)
+  expect(store.group_colors.丁).toMatch(/^#[0-9a-f]{6}$/i)
+  expect(new Set([colors.甲, colors.乙, colors.丙, store.group_colors.丁]).size).toBe(4)
   expect(store.all_groups).toEqual(['甲', '乙', '丙', '丁'])
   store.$dispose()
 })

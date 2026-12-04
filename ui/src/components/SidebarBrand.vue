@@ -38,7 +38,8 @@ const resourceStyle = computed(() => {
   if (badge.state === 'unknown') return {}
   const remaining = Math.max(0, Math.min(1, badge.remaining / (badge.end - badge.start)))
   return {
-    '--resource-badge-hue': badge.hue,
+    '--resource-primary-mix': `${badge.tone.primary}%`,
+    '--resource-warning-mix': `${badge.tone.warning}%`,
     '--resource-remaining': Math.round(remaining * 1000) / 1000
   }
 })
@@ -337,7 +338,7 @@ onUnmounted(() => {
     drop-shadow(0 0 14px color-mix(in srgb, var(--badge-tone) 40%, transparent));
 }
 /* 资源版本是刊头的说明行，下方一道细线表示剩余时间：整条淡轨是活动的全程，亮线从文字起点
-   铺到剩余比例处，越近末端越亮，末端一点亮芯带着淡淡的辉光，颜色随剩余时间由绿经黄到红。
+   铺到剩余比例处，越近末端越亮，末端一点亮芯带着淡淡的辉光，颜色在剩余时间充裕时保持主题蓝，后段经警示黄过渡到红。
    亮线出现时从文字起点生长到当前位置一次，之后保持静止。进度条不占文字的位置，名称再长也
    照常换行；无进行中的限时活动时为中性色且没有进度条。 */
 .sidebar-brand-resource {
@@ -364,7 +365,17 @@ onUnmounted(() => {
     color 0.16s ease;
 }
 .sidebar-brand-resource--dated {
-  --badge-tone: hsl(var(--resource-badge-hue) 62% 42%);
+  --badge-primary: #81a1c1;
+  --badge-alert: color-mix(
+    in oklab,
+    var(--mower-warning) var(--resource-warning-mix, 100%),
+    var(--mower-error)
+  );
+  --badge-tone: color-mix(
+    in oklab,
+    var(--badge-primary) var(--resource-primary-mix, 100%),
+    var(--badge-alert)
+  );
   --meter-core: color-mix(in oklab, var(--badge-tone), #000 12%);
   --meter-glow: drop-shadow(0 0 1.5px color-mix(in srgb, var(--badge-tone) 25%, transparent));
   /* 进度条画在按钮自己的层里：悬停底色之上、文字之下。 */
@@ -373,7 +384,7 @@ onUnmounted(() => {
   color: color-mix(in srgb, var(--badge-tone) 45%, var(--mower-text-muted));
 }
 :global(html[data-mower-theme='dark'] .sidebar-brand-resource--dated) {
-  --badge-tone: hsl(var(--resource-badge-hue) 58% 62%);
+  --badge-primary: var(--mower-primary);
   --meter-core: color-mix(in oklab, var(--badge-tone), #fff 40%);
   --meter-glow: drop-shadow(0 0 2px color-mix(in srgb, var(--badge-tone) 40%, transparent));
 }

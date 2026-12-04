@@ -1027,64 +1027,64 @@ function set_facility(e) {
     }
 
     .info {
-      background-color: rgba(32, 128, 240, 0.16);
+      background-color: var(--mower-info-block, rgba(76, 115, 168, 0.13));
       border-radius: 3px;
       border: 1px solid transparent;
       transition: all 0.3s;
       position: relative;
 
       &:hover {
-        background-color: rgba(32, 128, 240, 0.22);
+        background-color: color-mix(in srgb, var(--mower-info, #4c73a8) 22%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid rgb(32, 128, 240);
+        border: 1px solid var(--mower-info, #4c73a8);
       }
 
       .facility-name {
-        color: #2080f0;
+        color: var(--mower-info-text, var(--mower-info, #3a5d8c));
       }
     }
 
     .warning {
-      background-color: rgba(240, 160, 32, 0.16);
+      background-color: var(--mower-warning-block, rgba(196, 114, 34, 0.14));
       border-radius: 3px;
       border: 1px solid transparent;
       transition: all 0.3s;
       position: relative;
 
       &:hover {
-        background-color: rgba(240, 160, 32, 0.22);
+        background-color: color-mix(in srgb, var(--mower-warning, #c47222) 22%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid rgb(240, 160, 32);
+        border: 1px solid var(--mower-warning, #c47222);
       }
 
       .facility-name {
-        color: #f0a020;
+        color: var(--mower-warning-text, var(--mower-warning, #a35b14));
       }
     }
 
     .primary {
-      background-color: rgba(24, 160, 88, 0.16);
+      background-color: var(--mower-success-block, rgba(46, 125, 91, 0.13));
       border-radius: 3px;
       border: 1px solid transparent;
       transition: all 0.3s;
 
       &:hover {
-        background-color: rgba(24, 160, 88, 0.22);
+        background-color: color-mix(in srgb, var(--mower-success, #2e7d5b) 22%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid rgb(24, 160, 88);
+        border: 1px solid var(--mower-success, #2e7d5b);
       }
 
       .facility-name {
-        color: #18a058;
+        color: var(--mower-success-text, var(--mower-success, #216346));
       }
     }
   }
@@ -1101,7 +1101,8 @@ function set_facility(e) {
   display: flex;
   align-items: center;
   justify-content: center;
-  border: 1px dashed rgb(51, 54, 57);
+  border: 1px dashed var(--mower-border, #d8dfea);
+  color: var(--mower-text-muted, #6c768a);
   opacity: 0.6;
   transition: all 0.3s;
   cursor: pointer;
@@ -1109,8 +1110,8 @@ function set_facility(e) {
 
   &:hover {
     opacity: 1;
-    border: 1px dashed rgb(54, 173, 106);
-    color: rgb(54, 173, 106);
+    border: 1px dashed var(--mower-primary, #5e81ac);
+    color: var(--mower-primary, #5e81ac);
   }
 
   div {
@@ -1144,11 +1145,11 @@ function set_facility(e) {
 }
 
 .facility-drag-target {
-  outline: 2px solid var(--mower-primary, #18a058);
+  outline: 2px solid var(--mower-primary, #5e81ac);
   outline-offset: 2px;
   border-radius: calc(6px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
-  box-shadow: 0 0 0 5px color-mix(in srgb, var(--mower-primary, #18a058) 12%, transparent);
+  box-shadow: 0 0 0 5px color-mix(in srgb, var(--mower-primary, #5e81ac) 12%, transparent);
 }
 
 .product-bg {
@@ -1178,7 +1179,7 @@ function set_facility(e) {
   width: 45px;
   height: 45px;
   opacity: 0.35;
-  background-color: red;
+  background-color: var(--mower-error, #bf616a);
   pointer-events: none;
 }
 </style>

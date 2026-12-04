@@ -7,6 +7,30 @@ import axios from 'axios'
 import { deepcopy } from '@/utils/deepcopy'
 import { factory_product_ids } from '@/utils/base_products'
 
+const NORD_GROUP_COLORS = [
+  '#5e81ac',
+  '#d08770',
+  '#a3be8c',
+  '#b48ead',
+  '#ebcb8b',
+  '#bf616a',
+  '#88c0d0',
+  '#81a1c1',
+  '#8fbcbb',
+  '#c89b6d',
+  '#7f9a65',
+  '#9b7297',
+  '#c97882',
+  '#6497a8',
+  '#7589b5',
+  '#b3745b'
+]
+
+function nordGroupColor(index) {
+  if (index < NORD_GROUP_COLORS.length) return NORD_GROUP_COLORS[index]
+  return `hsl(${Math.round((index * 137.508) % 360)}, 38%, 58%)`
+}
+
 const createPlanStore = (id, endpoint, rescue = false) =>
   defineStore(id, () => {
     const initialized = ref(false)
@@ -459,10 +483,7 @@ const createPlanStore = (id, endpoint, rescue = false) =>
     const group_colors = computed(() =>
       Object.fromEntries([
         ['', 'transparent'],
-        ...all_groups.value.map((name, index) => [
-          name,
-          `hsl(${(360 / all_groups.value.length) * index}, 80%, 45%)`
-        ])
+        ...all_groups.value.map((name, index) => [name, nordGroupColor(index)])
       ])
     )
 

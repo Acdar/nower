@@ -41,6 +41,15 @@ function timestamp(value) {
 // 已发布的资源以此时间表示长期开放，不作为实际作战关闭日期。
 const PERMANENT_ACTIVITY_END = 4092580799
 
+// 剩余时间较充裕时保持主题蓝，进入后段（45%→30%）过渡到警示黄，最后（30%→0%）加深到告警红，
+// 全程不经过绿色，并直接沿用当前明暗主题的语义色。
+function countdownTone(remaining) {
+  return {
+    primary: Math.round(Math.max(0, Math.min(1, (remaining - 0.3) / 0.15)) * 100),
+    warning: Math.round(Math.max(0, Math.min(1, remaining / 0.3)) * 100)
+  }
+}
+
 function eventBadge(event, kind, now) {
   event ||= {}
   const start = timestamp(event.time)
@@ -63,7 +72,7 @@ function eventBadge(event, kind, now) {
     ...base,
     start,
     end,
-    hue: Math.round(140 * remaining),
+    tone: countdownTone(remaining),
     state: now >= end ? 'ended' : now < start ? 'upcoming' : 'active',
     remaining: Math.max(0, end - now),
     refresh: now < end

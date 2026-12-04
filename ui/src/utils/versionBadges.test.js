@@ -122,12 +122,12 @@ describe('installed resource badges', () => {
     expect(resourceVersionBadge(metadata, start + 5 * 86400000)).toMatchObject({
       name: '昨日海',
       state: 'active',
-      hue: 70
+      tone: { primary: 100, warning: 100 }
     })
     expect(resourceVersionBadge(metadata, end)).toMatchObject({
       name: '较晚关闭',
       state: 'active',
-      hue: 47
+      tone: { primary: 22, warning: 100 }
     })
   })
 
@@ -141,7 +141,7 @@ describe('installed resource badges', () => {
     ]) {
       const badge = resourceVersionBadge(metadata, now)
       expect(badge).toMatchObject({ state: 'unknown', refresh: false })
-      expect(badge.hue).toBeUndefined()
+      expect(badge.tone).toBeUndefined()
       expect(resourceVersionHint('卫戍协议:规程', badge)).toContain('长期开放')
       expect(resourceVersionHint('卫戍协议:规程', badge)).not.toContain('2099')
       expect(resourceVersionHint('卫戍协议:规程', badge)).not.toContain('距作战关闭还有')
@@ -150,7 +150,7 @@ describe('installed resource badges', () => {
     expect(resourceVersionBadge({ activity: permanent, activities: [finite] }, now)).toMatchObject({
       name: '时间啊，向前！',
       state: 'active',
-      hue: 58
+      tone: { primary: 77, warning: 100 }
     })
   })
 
@@ -161,12 +161,12 @@ describe('installed resource badges', () => {
     }
     const badge = resourceVersionBadge(metadata, start)
     expect(badge).toMatchObject({ state: 'unknown', refresh: true })
-    expect(badge.hue).toBeUndefined()
+    expect(badge.tone).toBeUndefined()
     expect(resourceVersionHint('当前资源', badge)).toContain('活动开始')
     expect(resourceVersionHint('当前资源', badge)).toContain('卡池「卡池」结束')
     expect(resourceVersionBadge(metadata, start + 60000)).toMatchObject({
       state: 'active',
-      hue: 140
+      tone: { primary: 100, warning: 100 }
     })
   })
 
@@ -216,18 +216,29 @@ describe('installed resource badges', () => {
     expect(resourceActivityBadges({ activity, activities: [] }, start)).toEqual([])
   })
 
-  it('moves from green through yellow to red and becomes neutral when the activity closes', () => {
-    expect(resourceVersionBadge({ activity }, start)).toMatchObject({ state: 'active', hue: 140 })
-    expect(resourceVersionBadge({ activity }, start + (end - start) / 2)).toMatchObject({
+  it('stays theme blue while time is plentiful, shifts through warning yellow to red, and becomes neutral when closed', () => {
+    expect(resourceVersionBadge({ activity }, start)).toMatchObject({
       state: 'active',
-      hue: 70
+      tone: { primary: 100, warning: 100 }
     })
-    expect(resourceVersionBadge({ activity }, end - 1).hue).toBe(0)
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.5)).toMatchObject({
+      state: 'active',
+      tone: { primary: 100, warning: 100 }
+    })
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.7)).toMatchObject({
+      state: 'active',
+      tone: { primary: 0, warning: 100 }
+    })
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.85)).toMatchObject({
+      state: 'active',
+      tone: { primary: 0, warning: 50 }
+    })
+    expect(resourceVersionBadge({ activity }, end - 1).tone).toEqual({ primary: 0, warning: 0 })
     expect(resourceVersionBadge({ activity }, end)).toMatchObject({
       state: 'unknown',
       refresh: false
     })
-    expect(resourceVersionBadge({ activity }, end + 86400000).hue).toBeUndefined()
+    expect(resourceVersionBadge({ activity }, end + 86400000).tone).toBeUndefined()
     expect(resourceVersionBadge({ activity }, start - 86400000)).toMatchObject({
       state: 'unknown',
       refresh: true
@@ -250,7 +261,7 @@ describe('installed resource badges', () => {
     expect(resourceVersionBadge({ activity, gacha }, start)).toMatchObject({
       name: '昨日海',
       state: 'active',
-      hue: 140,
+      tone: { primary: 100, warning: 100 },
       gacha: { name: '海渊巡游', kind: '卡池', state: 'unknown', refresh: false }
     })
   })
@@ -269,7 +280,7 @@ describe('installed resource badges', () => {
       state: 'unknown',
       refresh: false
     })
-    expect(resourceVersionBadge(metadata, start).hue).toBeUndefined()
+    expect(resourceVersionBadge(metadata, start).tone).toBeUndefined()
   })
 
   it('states the actual event end in the game timezone and remaining time without claiming resource expiry', () => {
