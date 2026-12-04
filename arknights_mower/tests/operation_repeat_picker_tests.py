@@ -451,3 +451,112 @@ def test_potion_confirm_ignores_lingering_dialog_frames_then_backs_out(monkeypat
     assert solver.transition() is None
     solver.tap.assert_not_called()
     solver.back.assert_called_once()
+
+
+def test_repeat_picker_waits_for_delayed_open_animation_before_falling_back(
+    monkeypatch,
+):
+    solver = make_solver(
+        monkeypatch, simulated_ap=90, ap_cost=21, medicine_expire_days=0
+    )
+    monkeypatch.setattr(
+        operation.rapidocr,
+        "engine",
+        MagicMock(return_value=([[None, "90/210", 0.99]], None)),
+    )
+    solver.scene = MagicMock(return_value=Scene.OPERATOR_BEFORE)
+    solver.recog = make_stage_frame(picker_open=False, proxy_checked=True)
+    solver.number = MagicMock(return_value=1)
+
+    assert solver.transition() is None
+    solver.tap.assert_called_once_with(operation.REPEAT_BUTTON_POS, interval=0.5)
+
+    for _ in range(2):
+        assert solver.transition() is None
+        solver.tap_element.assert_not_called()
+    assert solver.sleep.call_count == 2
+    solver.sleep.assert_called_with(0.5)
+    assert solver.auto_repeat
+
+    for val, plus_offsets in [(1, ()), (4, (1,))]:
+        solver.recog = make_stage_frame(
+            picker_open=True, proxy_checked=True, plus_offsets=plus_offsets
+        )
+        solver.number = MagicMock(return_value=val)
+        assert solver.transition() is None
+
+    solver.recog = make_stage_frame(picker_open=False, proxy_checked=True)
+    solver.number = MagicMock(return_value=4)
+    solver.tap_element.reset_mock()
+    assert solver.transition() is None
+    assert solver.current_batch_repeat_count == 4
+    solver.tap_element.assert_called_once_with("ope_start", interval=2)
+
+
+def test_repeat_picker_falls_back_to_single_run_after_wait_limit(monkeypatch):
+    solver = make_solver(
+        monkeypatch, simulated_ap=90, ap_cost=21, medicine_expire_days=0
+    )
+    monkeypatch.setattr(
+        operation.rapidocr,
+        "engine",
+        MagicMock(return_value=([[None, "90/210", 0.99]], None)),
+    )
+    solver.scene = MagicMock(return_value=Scene.OPERATOR_BEFORE)
+    solver.recog = make_stage_frame(picker_open=False, proxy_checked=True)
+    solver.number = MagicMock(return_value=1)
+
+    assert solver.transition() is None
+    for _ in range(2):
+        assert solver.transition() is None
+    assert solver.sleep.call_count == 2
+    solver.tap_element.assert_not_called()
+
+    solver.tap_element.reset_mock()
+    assert solver.transition() is None
+    assert solver.current_batch_repeat_count == 1
+    assert not solver.auto_repeat
+    solver.tap_element.assert_called_once_with("ope_start", interval=2)
+
+
+def test_unlimited_target_continues_while_remaining_ap_can_afford_stage(monkeypatch):
+    solver = make_solver(
+        monkeypatch, simulated_ap=95, ap_cost=21, medicine_expire_days=0
+    )
+    solver._inventory_limit_reached = MagicMock(return_value=False)
+    solver._should_stop_for_deadline = MagicMock(return_value=False)
+    desired_history = []
+
+    def fake_batch(self):
+        desired_history.append(solver.desired_repeat_times)
+        solver.current_batch_success = True
+        solver.current_batch_repeat_count = (
+            1 if len(desired_history) == 1 else solver.desired_repeat_times
+        )
+        solver.current_batch_duration_seconds = 30.0
+        solver.current_batch_started_at = None
+        solver.current_batch_finished_at = None
+
+    monkeypatch.setattr(operation.SceneGraphSolver, "run", fake_batch)
+
+    result = solver.run(
+        stage_id="DS-7",
+        target_total_runs=None,
+        simulated_current_ap=95,
+        ap_cost=21,
+        stage_duration_seconds=30,
+    )
+    assert desired_history == [4, 3]
+    assert result["executed_runs"] == 4
+    assert result["simulated_current_ap"] == 11
+
+    desired_history.clear()
+    result_unknown_ap = solver.run(
+        stage_id="DS-7",
+        target_total_runs=None,
+        simulated_current_ap=None,
+        ap_cost=21,
+        stage_duration_seconds=30,
+    )
+    assert desired_history == [10]
+    assert result_unknown_ap["executed_runs"] == 1

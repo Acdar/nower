@@ -41,6 +41,7 @@ MAX_REPEAT_TIMES = 10
 REPEAT_PICKER_STEP_Y = 78
 REPEAT_PICKER_MAX_SWIPE_STEPS = 4
 MAX_REPEAT_SCROLL_ATTEMPTS = 10
+MAX_REPEAT_OPEN_WAIT_ATTEMPTS = 2
 REPEAT_BUTTON_POS = (1501, 891)
 REPEAT_PICKER_CENTER = (1500, 595)
 PROXY_CHECKBOX_Y = 888
@@ -74,6 +75,8 @@ class OperationSolver(SceneGraphSolver):
     repeat_scroll_attempts: int = 0
     repeat_close_attempts: int = 0
     closing_repeat_picker: bool = False
+    waiting_repeat_picker_open: bool = False
+    repeat_open_wait_attempts: int = 0
 
     def run(
         self,
@@ -301,6 +304,13 @@ class OperationSolver(SceneGraphSolver):
                         and not self.potion_rejected
                         and self.before_single_battle is None
                     )
+                    and not (
+                        self.before_single_battle is None
+                        and self.ap_cost is not None
+                        and self.ap_cost > 0
+                        and self.simulated_current_ap is not None
+                        and self.simulated_current_ap >= self.ap_cost
+                    )
                 ):
                     logger.debug(
                         "stop operation loop because target_total_runs is not limited | stage_id=%s",
@@ -416,6 +426,8 @@ class OperationSolver(SceneGraphSolver):
         self.repeat_scroll_attempts = 0
         self.repeat_close_attempts = 0
         self.closing_repeat_picker = False
+        self.waiting_repeat_picker_open = False
+        self.repeat_open_wait_attempts = 0
         self.potion_eaten_this_batch = False
         self.potion_rejected_this_batch = False
         self.potion_confirm_wait_attempts = 0
@@ -775,6 +787,8 @@ class OperationSolver(SceneGraphSolver):
         self.repeat_scroll_attempts = 0
         self.repeat_close_attempts = 0
         self.closing_repeat_picker = False
+        self.waiting_repeat_picker_open = False
+        self.repeat_open_wait_attempts = 0
         self.current_batch_started_at = None
 
     def _confirm_potion_use(self, message: str) -> None:
@@ -844,6 +858,8 @@ class OperationSolver(SceneGraphSolver):
                 self.auto_repeat = False
             if self.auto_repeat:
                 if picker_open:
+                    self.waiting_repeat_picker_open = False
+                    self.repeat_open_wait_attempts = 0
                     return self._handle_repeat_picker(current_ap, max_ap)
                 if self.repeat_button_attempts == 0:
                     if (
@@ -861,6 +877,8 @@ class OperationSolver(SceneGraphSolver):
                         )
                     else:
                         self.repeat_button_attempts += 1
+                        self.waiting_repeat_picker_open = True
+                        self.repeat_open_wait_attempts = 0
                         self.tap(REPEAT_BUTTON_POS, interval=0.5)
                         return
                 elif self.find("operation/x3") or self.find("operation/x4"):
@@ -874,10 +892,22 @@ class OperationSolver(SceneGraphSolver):
                         repeat_times,
                     )
                     self.tap(self.get_pos(scope), interval=0.5)
+                    self.waiting_repeat_picker_open = False
                     self.auto_repeat = False
                     self.repeat_button_attempts = 0
                     return
                 else:
+                    if (
+                        getattr(self, "waiting_repeat_picker_open", False)
+                        and getattr(self, "repeat_open_wait_attempts", 0)
+                        < MAX_REPEAT_OPEN_WAIT_ATTEMPTS
+                        and getattr(self, "repeat_scroll_attempts", 0) == 0
+                        and self._repeat_picker_metrics() is not None
+                    ):
+                        self.repeat_open_wait_attempts += 1
+                        self.sleep(0.5)
+                        return
+                    self.waiting_repeat_picker_open = False
                     logger.debug(
                         "repeat picker closed/unmatched | attempts=%s | scroll_attempts=%s | metrics=%s",
                         self.repeat_button_attempts,
