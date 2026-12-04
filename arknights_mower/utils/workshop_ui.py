@@ -10,10 +10,38 @@ FORMULA_TABS = {
 CONFIRM_OPERATOR = (0.25, 0.95)
 OPEN_FORMULA = (0.45, 0.65)
 OPEN_WORKSHOP = (0.1, 0.95)
+DISMISS_FORMULA_POPUP = (0.08, 0.90)
 
 
 def scale_point(recognizer, point):
     return point[0] * recognizer.w, point[1] * recognizer.h
+
+
+def has_formula_item_popup(image) -> bool:
+    """Detect the centered white material detail modal on the formula list."""
+    import numpy as np
+
+    if not isinstance(image, np.ndarray) or image.ndim not in (2, 3):
+        return False
+    height, width = image.shape[:2]
+    if height <= 0 or width <= 0:
+        return False
+    roi = image[
+        int(height * 0.20) : int(height * 0.70),
+        int(width * 0.31) : int(width * 0.74),
+    ]
+    if roi.size == 0:
+        return False
+    if roi.ndim == 3:
+        if roi.shape[2] < 3:
+            return False
+        rgb = roi[:, :, :3]
+        low = rgb.min(axis=2)
+        high = rgb.max(axis=2)
+        mask = (low >= 220) & ((high - low) <= 20)
+    else:
+        mask = roi >= 220
+    return float(mask.mean()) >= 0.35
 
 
 def furniture_formula_name(image, name_box):

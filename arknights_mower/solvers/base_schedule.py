@@ -286,8 +286,10 @@ from arknights_mower.utils.trading_order import TradingOrder
 from arknights_mower.utils.workshop_limits import WorkshopSelectionBlocked
 from arknights_mower.utils.workshop_ui import (
     CONFIRM_OPERATOR,
+    DISMISS_FORMULA_POPUP,
     FORMULA_TABS,
     OPEN_FORMULA,
+    has_formula_item_popup,
     scale_point,
 )
 
@@ -7034,12 +7036,26 @@ class BaseSchedulerSolver(
             )
             send_message(msg, subject="训练室受保护，已跳过排班纠错", level="WARNING")
 
+    def _formula_item_popup_open(self) -> bool:
+        image = getattr(self.recog, "img", None)
+        if isinstance(image, np.ndarray):
+            return has_formula_item_popup(image)
+        return has_formula_item_popup(getattr(self.recog, "gray", None))
+
+    def _dismiss_formula_item_popup(self) -> bool:
+        if not self._formula_item_popup_open():
+            return False
+        logger.info("检测到加工配方页材料详情弹窗，点击空白区域关闭")
+        self.tap(scale_point(self.recog, DISMISS_FORMULA_POPUP), interval=0.5)
+        return True
+
     def _find_workshop_recipe(self, tab, candidates, *, ranked, reject, can_scan):
         """扫描当前页签；有优先级时记住候补所在页，返回前重新确认。"""
         active = dict.fromkeys(candidates)
         observed = {}
         previous = None
         page = 0
+        popup_dismissals = 0
 
         def scroll():
             self.swipe_noinertia(
@@ -7063,6 +7079,9 @@ class BaseSchedulerSolver(
             return visible
 
         while active and can_scan():
+            if popup_dismissals < 3 and self._dismiss_formula_item_popup():
+                popup_dismissals += 1
+                continue
             rows = self.item_list()
             visible = visible_recipes(rows)
             if visible and not ranked:
@@ -7095,10 +7114,13 @@ class BaseSchedulerSolver(
                 return None
             scroll()
         if can_scan():
-            visible = visible_recipes(self.item_list())
-            for name in active:
-                if name in visible:
-                    return name, visible[name]
+            if popup_dismissals < 3 and self._dismiss_formula_item_popup():
+                popup_dismissals += 1
+            if can_scan():
+                visible = visible_recipes(self.item_list())
+                for name in active:
+                    if name in visible:
+                        return name, visible[name]
         return None
 
     def generate_product(self, agent: str, *, task=None, snapshot=None):
@@ -7258,9 +7280,18 @@ class BaseSchedulerSolver(
             tasks = ["enter", "select", "process"]
             inf_material = "基建材料"
             deadline = datetime.now() + timedelta(minutes=5)
+            select_formula_waits = 0
+            formula_back_attempts = 0
 
             def can_scan():
                 return snapshot.is_current() and datetime.now() <= deadline
+
+            def reset_formula_selection():
+                nonlocal tab_queue, reset_scan, select_formula_waits
+                tasks[0] = "select"
+                tab_queue = available_queue()
+                reset_scan = True
+                select_formula_waits = 0
 
             def selection_log(name):
                 quantities = recipe_quantities(name, workshop_formula[name])
@@ -7284,11 +7315,13 @@ class BaseSchedulerSolver(
                 if datetime.now() > deadline:
                     raise Exception("循环运行时间超过 5 分钟，可能卡死")
                 scene = self.factory_scene()
-                if tasks[0] == "open_formula" and scene in (
-                    Scene.FACTORY_ROOM,
-                    Scene.INFRA_MAIN,
-                ):
-                    tasks[0] = "select"
+                if scene != Scene.FACTORY_FORMULA:
+                    formula_back_attempts = 0
+                if scene in (Scene.FACTORY_ROOM, Scene.INFRA_MAIN):
+                    if tasks[0] == "open_formula":
+                        tasks[0] = "select"
+                    elif tasks[0] == "select_formula":
+                        reset_formula_selection()
                 if scene == Scene.UNKNOWN:
                     unknown_cnt += 1
                     if unknown_cnt > 5:
@@ -7297,6 +7330,8 @@ class BaseSchedulerSolver(
                         self.enter_room("factory")
                         if tasks[0] == "open_formula":
                             tasks[0] = "select"
+                        elif tasks[0] == "select_formula":
+                            reset_formula_selection()
                     else:
                         self.sleep()
                 elif scene == Scene.CONNECTING:
@@ -7306,6 +7341,9 @@ class BaseSchedulerSolver(
                 ):
                     self.tap(scale_point(self.recog, CONFIRM_OPERATOR), interval=0.5)
                 elif scene == Scene.FACTORY_DASHBOARD:
+                    if tasks[0] == "select_formula":
+                        del tasks[0]
+                        select_formula_waits = 0
                     if tasks[0] == "enter":
                         if is_9colored:
                             observed_gap = deer_gap()
@@ -7565,51 +7603,79 @@ class BaseSchedulerSolver(
                         tasks.insert(0, "select")
                         reset_scan = True
                 elif scene == Scene.FACTORY_FORMULA:
-                    if tasks[0] == "open_formula":
-                        tasks[0] = "select"
-                    if tasks[0] in ["enter", "process"]:
-                        self.back()
-                    else:
-                        if reset_scan:
-                            # 重新切换材料则重头开始
-                            self.tap(tab_pos["芯片"], interval=0.2)
-                            self.tap(tab_pos[inf_material], interval=0.2)
-                            logger.debug("切换到基建材料页")
-                            reset_scan = False
-                        if not tab_queue:
-                            logger.info("没有任何材料满足条件，任务结束")
-                            tasks = []
-                            continue
-                        tab, candidates = tab_queue.popleft()
-                        self.tap(tab_pos[tab], interval=0.2)
-                        logger.info(f"开始检索{tab}的材料")
-                        selected = self._find_workshop_recipe(
-                            tab,
-                            candidates,
-                            ranked=manual_selection and tab == "精英材料",
-                            reject=reject_visible_recipe,
-                            can_scan=can_scan,
-                        )
-                        if selected is not None:
-                            current_name, pos = selected
-                            current_material = workshop_formula[current_name]
+                    if self._dismiss_formula_item_popup():
+                        formula_back_attempts = 0
+                        if tasks[0] == "select_formula":
+                            reset_formula_selection()
+                    elif tasks[0] == "select_formula":
+                        select_formula_waits += 1
+                        if select_formula_waits >= 2:
                             logger.info(
-                                f"检测到{current_name}满足条件，开始加工",
-                                extra=selection_log(current_name),
+                                f"点击{current_name}后仍停留在配方选择界面，尝试关闭弹窗并重新选料"
                             )
                             self.tap(
-                                (
-                                    (pos[0][0] + pos[1][0]) / 2,
-                                    (pos[0][1] + pos[1][1]) / 2,
-                                ),
+                                scale_point(self.recog, DISMISS_FORMULA_POPUP),
                                 interval=0.5,
                             )
-                            del tasks[0]
-                        elif is_9colored and any(
-                            name in blocked_materials for name in candidates
-                        ):
-                            tab_queue = available_queue()
-                            reset_scan = True
+                            reset_formula_selection()
+                    else:
+                        if tasks[0] == "open_formula":
+                            tasks[0] = "select"
+                        if tasks[0] in ["enter", "process"]:
+                            formula_back_attempts += 1
+                            if formula_back_attempts >= 2:
+                                logger.info(
+                                    "配方页返回未生效，点击空白区域尝试关闭弹窗"
+                                )
+                                self.tap(
+                                    scale_point(self.recog, DISMISS_FORMULA_POPUP),
+                                    interval=0.5,
+                                )
+                                formula_back_attempts = 0
+                            else:
+                                self.back()
+                        else:
+                            if reset_scan:
+                                # 重新切换材料则重头开始
+                                self.tap(tab_pos["芯片"], interval=0.2)
+                                self.tap(tab_pos[inf_material], interval=0.2)
+                                logger.debug("切换到基建材料页")
+                                reset_scan = False
+                            if not tab_queue:
+                                logger.info("没有任何材料满足条件，任务结束")
+                                tasks = []
+                                continue
+                            tab, candidates = tab_queue.popleft()
+                            self.tap(tab_pos[tab], interval=0.2)
+                            logger.info(f"开始检索{tab}的材料")
+                            selected = self._find_workshop_recipe(
+                                tab,
+                                candidates,
+                                ranked=manual_selection and tab == "精英材料",
+                                reject=reject_visible_recipe,
+                                can_scan=can_scan,
+                            )
+                            if selected is not None:
+                                current_name, pos = selected
+                                current_material = workshop_formula[current_name]
+                                logger.info(
+                                    f"检测到{current_name}满足条件，开始加工",
+                                    extra=selection_log(current_name),
+                                )
+                                self.tap(
+                                    (
+                                        (pos[0][0] + pos[1][0]) / 2,
+                                        (pos[0][1] + pos[1][1]) / 2,
+                                    ),
+                                    interval=0.5,
+                                )
+                                tasks[0] = "select_formula"
+                                select_formula_waits = 0
+                            elif is_9colored and any(
+                                name in blocked_materials for name in candidates
+                            ):
+                                tab_queue = available_queue()
+                                reset_scan = True
 
                 elif scene == Scene.FACTORY_PRODUCT_COLLECT:
                     self.recog.save_screencap("workshop")
