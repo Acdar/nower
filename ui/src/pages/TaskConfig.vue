@@ -526,27 +526,47 @@ onBeforeUnmount(() => {
                   <h2 :id="`task-page-${page.task.id}`" class="task-page-title">
                     {{ page.task.title }}
                   </h2>
-                  <span
-                    class="task-page-status"
-                    :class="`task-page-status--${page.status.tone}`"
-                    :data-task-state="page.status.tone"
-                  >
-                    {{ page.status.label }}
-                  </span>
-                  <!-- 右侧导航收起时，开关放在任务标题旁；导航可见时开关只在导航中。 -->
-                  <n-switch
-                    v-if="page.state.switchable"
-                    class="task-page-switch"
-                    size="small"
-                    :value="page.state.enabled"
-                    :disabled="page.state.disabled"
-                    :aria-label="`启用${page.task.title}`"
-                    :title="page.state.blockedReason || undefined"
-                    @update:value="(value) => setTaskEnabled(config, page.task.id, value)"
-                  />
                 </div>
                 <p class="task-page-group">{{ page.group.title }} · {{ page.group.rhythm }}</p>
               </div>
+              <div
+                v-if="page.state.switchable"
+                class="task-page-toggle"
+                :class="[
+                  `task-page-toggle--${page.status.tone}`,
+                  { 'task-page-toggle--disabled': page.state.disabled }
+                ]"
+                :title="page.state.blockedReason || undefined"
+              >
+                <span
+                  class="task-page-status task-page-status--inline"
+                  :class="`task-page-status--${page.status.tone}`"
+                  :data-task-state="page.status.tone"
+                  @click="
+                    !page.state.disabled &&
+                    setTaskEnabled(config, page.task.id, !page.state.enabled)
+                  "
+                >
+                  {{ page.status.label }}
+                </span>
+                <n-switch
+                  class="task-page-switch"
+                  size="medium"
+                  :value="page.state.enabled"
+                  :disabled="page.state.disabled"
+                  :aria-label="`启用${page.task.title}`"
+                  :title="page.state.blockedReason || undefined"
+                  @update:value="(value) => setTaskEnabled(config, page.task.id, value)"
+                />
+              </div>
+              <span
+                v-else
+                class="task-page-status"
+                :class="`task-page-status--${page.status.tone}`"
+                :data-task-state="page.status.tone"
+              >
+                {{ page.status.label }}
+              </span>
             </header>
             <TaskPanel :task="page.task.id" :context="context">
               <component :is="taskEditors[page.task.id]" v-if="mounted.includes(page.task.id)" />
@@ -839,6 +859,7 @@ onBeforeUnmount(() => {
 }
 
 .task-page-titles {
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -860,22 +881,32 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 
-/* 状态标签：已启用为绿色，需要处理为橙色，未启用和没有开关的任务为灰色。 */
+/* 状态标签：已启用为主题色，需要处理为橙色，未启用和没有开关的任务为灰色。 */
 .task-page-status {
   flex: none;
-  padding: 0 8px;
+  padding: 0 10px;
   border-radius: 999px;
   background: var(--mower-control-surface);
   color: var(--mower-text-muted);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 20px;
+  line-height: 24px;
   white-space: nowrap;
 }
 
+.task-page-status--inline {
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 13px;
+  line-height: 1;
+  user-select: none;
+  cursor: pointer;
+}
+
 .task-page-status--on {
-  background: var(--mower-success-block);
-  color: var(--mower-success-text);
+  background: var(--mower-primary-block);
+  color: var(--mower-primary-text);
 }
 
 .task-page-status--attention {
@@ -883,9 +914,45 @@ onBeforeUnmount(() => {
   color: var(--mower-warning-text);
 }
 
-/* 右侧导航可见时开关只在导航中。 */
+.task-page-status--inline.task-page-status--on,
+.task-page-status--inline.task-page-status--attention {
+  background: transparent;
+}
+
+.task-page-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px 5px 12px;
+  border: 1px solid var(--settings-border);
+  border-radius: 999px;
+  background: var(--mower-surface);
+  transition:
+    border-color 0.2s ease,
+    background-color 0.2s ease;
+}
+
+.task-page-toggle--on {
+  border-color: color-mix(in srgb, var(--mower-primary) 38%, var(--settings-border));
+  background: var(--mower-primary-block);
+}
+
+.task-page-toggle--attention {
+  border-color: color-mix(in srgb, var(--mower-warning) 42%, var(--settings-border));
+  background: var(--mower-warning-block);
+}
+
+.task-page-toggle--disabled {
+  opacity: 0.6;
+}
+
+.task-page-toggle--disabled .task-page-status--inline {
+  cursor: not-allowed;
+}
+
 .task-page-switch {
-  display: none;
+  display: inline-flex;
   flex: none;
 }
 
@@ -999,10 +1066,6 @@ onBeforeUnmount(() => {
   .task-config-narrow {
     display: flex;
   }
-
-  .task-page-switch {
-    display: inline-flex;
-  }
 }
 
 @container main-content (max-width: 720px) {
@@ -1012,6 +1075,11 @@ onBeforeUnmount(() => {
 
   .task-page-header {
     padding-top: 16px;
+  }
+
+  .task-page-toggle {
+    gap: 6px;
+    padding: 4px 8px 4px 10px;
   }
 }
 </style>
