@@ -60,7 +60,7 @@ import '@/styles/settings.css'
 // 导航同时列出两部分，/tasks/<任务> 和 /settings/<分类> 都打开这一页（见 pages/Configuration.vue）。
 // 地址跟随当前看到的任务或分类；/tasks 回到这个浏览器中上次看到的位置，第一次从导航中排在最前的任务开始。
 // 导航和页面的顺序可以自定义，导航宽度可以拖动调整，都保存在 gui.yml。
-// 内容区较窄时不显示右侧导航，页面顶部改用任务选择，每项任务的开关放在它的标题旁。
+// 内容区较窄时不显示右侧导航，页面顶部改用任务选择。
 defineOptions({ name: 'TaskConfigPage' })
 
 const route = useRoute()
@@ -539,6 +539,7 @@ onBeforeUnmount(() => {
                 :title="page.state.blockedReason || undefined"
               >
                 <span
+                  :id="`task-page-status-${page.task.id}`"
                   class="task-page-status task-page-status--inline"
                   :class="`task-page-status--${page.status.tone}`"
                   :data-task-state="page.status.tone"
@@ -555,6 +556,11 @@ onBeforeUnmount(() => {
                   :value="page.state.enabled"
                   :disabled="page.state.disabled"
                   :aria-label="`启用${page.task.title}`"
+                  :aria-describedby="
+                    page.status.tone === 'attention'
+                      ? `task-page-status-${page.task.id}`
+                      : undefined
+                  "
                   :title="page.state.blockedReason || undefined"
                   @update:value="(value) => setTaskEnabled(config, page.task.id, value)"
                 />
