@@ -3727,19 +3727,19 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
 }
 
 .home-container {
-  --lg-focus: #4e648e;
-  --lg-surface-top: rgba(250, 251, 253, 0.96);
-  --lg-surface-bottom: rgba(237, 241, 247, 0.94);
-  --lg-action-surface: #edf1f7;
-  --lg-line-base: #fafbfd;
+  --lg-focus: var(--mower-primary, #8b2942);
+  --lg-surface-top: rgba(253, 252, 250, 0.96);
+  --lg-surface-bottom: rgba(245, 242, 236, 0.94);
+  --lg-action-surface: #f5f2ec;
+  --lg-line-base: #fdfcfa;
   --lg-primary: #2e7d5b;
   /* 副表名与任务栏强调用主题色；--lg-primary 留给开始、完成等语义状态。 */
-  --lg-accent: #4e648e;
+  --lg-accent: var(--mower-primary, #8b2942);
   --lg-error: #c93850;
   --lg-warning: #c47222;
   --lg-info: #4c73a8;
   --lg-btn-shadow:
-    inset 0 0.5px 0 rgba(255, 255, 255, 0.78), 0 4px 12px -8px rgba(42, 48, 60, 0.22);
+    inset 0 0.5px 0 rgba(255, 255, 255, 0.78), 0 4px 12px -8px rgba(46, 43, 39, 0.22);
   --lg-btn-sheen: linear-gradient(
     115deg,
     rgba(255, 255, 255, 0) 30%,
@@ -3747,8 +3747,8 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
     rgba(255, 255, 255, 0) 66%
   );
   --lg-btn-neutral-bg: linear-gradient(145deg, var(--lg-surface-top), var(--lg-surface-bottom));
-  --lg-btn-neutral-line: rgba(108, 118, 138, 0.18);
-  --lg-btn-neutral-label: #2a303c;
+  --lg-btn-neutral-line: rgba(117, 111, 102, 0.2);
+  --lg-btn-neutral-label: #2e2b27;
   --lg-btn-primary-bg: linear-gradient(
     145deg,
     color-mix(in srgb, var(--lg-primary) 8%, var(--lg-surface-top)),
@@ -3771,13 +3771,13 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
 
 html[data-mower-theme='dark'] .home-container,
 html[data-window-shell-theme='dark'] .home-container {
-  --lg-focus: #88c0d0;
+  --lg-focus: var(--mower-primary, #81a1c1);
   --lg-surface-top: rgba(64, 70, 89, 0.96);
   --lg-surface-bottom: rgba(54, 59, 76, 0.94);
   --lg-action-surface: #363b4c;
   --lg-line-base: #363b4c;
   --lg-primary: #a3be8c;
-  --lg-accent: #88c0d0;
+  --lg-accent: var(--mower-primary, #81a1c1);
   --lg-error: #e28c96;
   --lg-warning: #ebcb8b;
   --lg-info: #88c0d0;

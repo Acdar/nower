@@ -87,7 +87,7 @@ const themes = [
     lightTheme,
     mowerLightThemeOverrides,
     mowerLightCssVariables,
-    { color: 'rgba(42, 48, 60, 0.92)', textColor: '#f5f7fb' }
+    { color: 'rgba(46, 43, 39, 0.92)', textColor: '#fbf9f5' }
   ],
   [
     'dark',

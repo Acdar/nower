@@ -8,27 +8,27 @@ import { deepcopy } from '@/utils/deepcopy'
 import { factory_product_ids } from '@/utils/base_products'
 
 const NORD_GROUP_COLORS = [
-  '#5e81ac',
-  '#d08770',
-  '#a3be8c',
-  '#b48ead',
-  '#ebcb8b',
-  '#bf616a',
-  '#88c0d0',
-  '#81a1c1',
-  '#8fbcbb',
-  '#c89b6d',
-  '#7f9a65',
-  '#9b7297',
-  '#c97882',
-  '#6497a8',
-  '#7589b5',
-  '#b3745b'
+  '#3f72af',
+  '#d97248',
+  '#5c9c58',
+  '#9b5ea8',
+  '#d49b2a',
+  '#c94a59',
+  '#2f95ad',
+  '#4e7fc2',
+  '#38998c',
+  '#c7823a',
+  '#4b8a68',
+  '#8458b3',
+  '#c7547b',
+  '#3b879c',
+  '#5d6eb5',
+  '#b55e43'
 ]
 
 function nordGroupColor(index) {
   if (index < NORD_GROUP_COLORS.length) return NORD_GROUP_COLORS[index]
-  return `hsl(${Math.round((index * 137.508) % 360)}, 38%, 58%)`
+  return `hsl(${Math.round((index * 137.508) % 360)}, 52%, 48%)`
 }
 
 const createPlanStore = (id, endpoint, rescue = false) =>

@@ -1697,23 +1697,22 @@ function lineClasses(row) {
   --log-scroll-padding: 12px;
   --log-detail-toggle-width: 18px;
   --log-detail-toggle-gap: 5px;
-  --log-muted-ink: #6c768a;
-  --log-detail-ink: #5a6478;
-  --log-time-ink: #45689c;
+  --log-muted-ink: #756f66;
+  --log-detail-ink: #59544c;
+  --log-time-ink: var(--mower-primary, #8b2942);
   --log-room-ink: #2e7d5b;
   --log-operator-ink: #c93850;
   --log-warning-ink: #c47222;
   --log-error-ink: #c93850;
   --log-warning-tint: rgb(196 114 34 / 13%);
   --log-error-tint: rgb(201 56 80 / 12%);
-  --log-hover-tint: rgb(108 118 138 / 7%);
-  --log-ink: var(--mower-text, #2a303c);
+  --log-hover-tint: rgb(117 111 102 / 7%);
+  --log-ink: var(--mower-text, #2e2b27);
   --log-group-rule: color-mix(in srgb, var(--log-ink) 16%, transparent);
   --log-body-weight: 400;
   --log-label-weight: 600;
   --log-alert-weight: 700;
-  --log-text-glow:
-    0 0 6px rgb(255 255 255 / 98%), 0 0 12px rgb(245 248 255 / 72%);
+  --log-text-glow: 0 0 6px rgb(255 255 255 / 98%), 0 0 12px rgb(251 249 245 / 78%);
   --log-accent-glow:
     0 0 5px rgb(255 255 255 / 98%),
     0 0 11px color-mix(in srgb, currentColor 28%, rgb(255 255 255 / 92%));
@@ -1960,7 +1959,7 @@ function lineClasses(row) {
 }
 
 .log-token--backup {
-  color: var(--log-room-ink);
+  color: var(--mower-primary, var(--log-time-ink));
 }
 .log-recruit-slot,
 .log-facility-heading {
@@ -2609,16 +2608,14 @@ html[data-window-shell-theme='dark'] .log-output {
   --log-body-weight: 375;
   --log-label-weight: 500;
   --log-alert-weight: 600;
-  --log-text-glow:
-    0 0 6px rgb(36 40 52 / 92%), 0 0 12px rgb(216 222 233 / 18%);
+  --log-text-glow: 0 0 6px rgb(36 40 52 / 92%), 0 0 12px rgb(216 222 233 / 18%);
   --log-accent-glow:
-    0 0 6px rgb(36 40 52 / 92%),
-    0 0 11px color-mix(in srgb, currentColor 38%, transparent);
+    0 0 6px rgb(36 40 52 / 92%), 0 0 11px color-mix(in srgb, currentColor 38%, transparent);
   --log-sheen-opacity: 0.96;
   --log-sheen-protection: 0.2;
   --log-muted-ink: #949cb0;
   --log-detail-ink: #a5aec2;
-  --log-time-ink: #88c0d0;
+  --log-time-ink: var(--mower-primary, #81a1c1);
   --log-room-ink: #a3be8c;
   --log-operator-ink: #e28c96;
   --log-recruit-one-ink: #8fbcbb;
@@ -2635,6 +2632,7 @@ html[data-window-shell-theme='dark'] .log-output {
 :is(
   .log-stamp,
   .log-time,
+  .log-token--backup,
   .log-token--room,
   .log-token--operator,
   .log-token--warning,

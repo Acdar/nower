@@ -19,7 +19,7 @@
   --settings-control-width: 22rem;
   --settings-number-width: 11rem;
   --settings-accent-ring: color-mix(in srgb, var(--mower-primary) 28%, transparent);
-  --settings-backdrop: var(--window-shell-content-surface, var(--mower-page, #f5f7fb));
+  --settings-backdrop: var(--window-shell-content-surface, var(--mower-page, #fbf9f5));
   min-width: 0;
   color: var(--mower-text);
 }

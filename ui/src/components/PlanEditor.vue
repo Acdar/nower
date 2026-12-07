@@ -1027,19 +1027,19 @@ function set_facility(e) {
     }
 
     .info {
-      background-color: var(--mower-info-block, rgba(76, 115, 168, 0.13));
+      background-color: color-mix(in srgb, var(--mower-info, #4c73a8) 20%, transparent);
       border-radius: 3px;
-      border: 1px solid transparent;
+      border: 1px solid color-mix(in srgb, var(--mower-info, #4c73a8) 28%, transparent);
       transition: all 0.3s;
       position: relative;
 
       &:hover {
-        background-color: color-mix(in srgb, var(--mower-info, #4c73a8) 22%, transparent);
+        background-color: color-mix(in srgb, var(--mower-info, #4c73a8) 28%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid var(--mower-info, #4c73a8);
+        border: 1.5px solid var(--mower-info, #4c73a8);
       }
 
       .facility-name {
@@ -1048,19 +1048,19 @@ function set_facility(e) {
     }
 
     .warning {
-      background-color: var(--mower-warning-block, rgba(196, 114, 34, 0.14));
+      background-color: color-mix(in srgb, var(--mower-warning, #c47222) 20%, transparent);
       border-radius: 3px;
-      border: 1px solid transparent;
+      border: 1px solid color-mix(in srgb, var(--mower-warning, #c47222) 28%, transparent);
       transition: all 0.3s;
       position: relative;
 
       &:hover {
-        background-color: color-mix(in srgb, var(--mower-warning, #c47222) 22%, transparent);
+        background-color: color-mix(in srgb, var(--mower-warning, #c47222) 28%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid var(--mower-warning, #c47222);
+        border: 1.5px solid var(--mower-warning, #c47222);
       }
 
       .facility-name {
@@ -1069,18 +1069,18 @@ function set_facility(e) {
     }
 
     .primary {
-      background-color: var(--mower-success-block, rgba(46, 125, 91, 0.13));
+      background-color: color-mix(in srgb, var(--mower-success, #2e7d5b) 20%, transparent);
       border-radius: 3px;
-      border: 1px solid transparent;
+      border: 1px solid color-mix(in srgb, var(--mower-success, #2e7d5b) 28%, transparent);
       transition: all 0.3s;
 
       &:hover {
-        background-color: color-mix(in srgb, var(--mower-success, #2e7d5b) 22%, transparent);
+        background-color: color-mix(in srgb, var(--mower-success, #2e7d5b) 28%, transparent);
       }
 
       &.true {
         background-color: var(--n-color);
-        border: 1px solid var(--mower-success, #2e7d5b);
+        border: 1.5px solid var(--mower-success, #2e7d5b);
       }
 
       .facility-name {

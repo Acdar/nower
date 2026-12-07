@@ -1224,13 +1224,13 @@ html {
 }
 
 .provider--window-shell {
-  --window-shell-frame-surface: #eaeff6;
-  --window-shell-content-surface: #f5f7fb;
-  --window-shell-content-shadow-left: rgba(42, 48, 60, 0.11);
-  --window-shell-content-shadow-top: rgba(42, 48, 60, 0.06);
-  --window-shell-content-shadow-corner: rgba(42, 48, 60, 0.08);
-  --window-shell-scrollbar-thumb: rgba(108, 118, 138, 0.24);
-  --window-shell-scrollbar-thumb-hover: rgba(108, 118, 138, 0.38);
+  --window-shell-frame-surface: #f4f1eb;
+  --window-shell-content-surface: #fbf9f5;
+  --window-shell-content-shadow-left: rgba(46, 43, 39, 0.11);
+  --window-shell-content-shadow-top: rgba(46, 43, 39, 0.06);
+  --window-shell-content-shadow-corner: rgba(46, 43, 39, 0.08);
+  --window-shell-scrollbar-thumb: rgba(117, 111, 102, 0.24);
+  --window-shell-scrollbar-thumb-hover: rgba(117, 111, 102, 0.38);
   display: flex;
   flex-direction: column;
   box-sizing: border-box;
@@ -1329,29 +1329,29 @@ html[data-window-shell-theme='dark'] .provider--window-shell {
 .n-input {
   --n-height: 36px !important;
   --n-border-radius: calc(8px * var(--mower-corner-scale)) !important;
-  --n-border: 1px solid #d8dfea !important;
-  --n-border-hover: 1px solid #5c6f94 !important;
-  --n-border-focus: 1px solid #3e4656 !important;
-  --n-color: #edf1f7 !important;
-  --n-color-hover: #edf1f7 !important;
-  --n-color-focus: #edf1f7 !important;
+  --n-border: 1px solid #e5e0d7 !important;
+  --n-border-hover: 1px solid #a13652 !important;
+  --n-border-focus: 1px solid #8b2942 !important;
+  --n-color: #f5f2ec !important;
+  --n-color-hover: #f5f2ec !important;
+  --n-color-focus: #f5f2ec !important;
   --n-padding-left: 12px !important;
   --n-padding-right: 12px !important;
   --n-padding-vertical: 0 !important;
-  --n-text-color: #2a303c !important;
-  --n-placeholder-color: #7b8598 !important;
-  --n-box-shadow-focus: 0 0 0 2px rgba(78, 100, 142, 0.22) !important;
+  --n-text-color: #2e2b27 !important;
+  --n-placeholder-color: #8c857b !important;
+  --n-box-shadow-focus: 0 0 0 2px rgba(139, 41, 66, 0.22) !important;
 }
 html[data-mower-theme='dark'] .n-input {
   --n-border: 1px solid #4a5268 !important;
-  --n-border-hover: 1px solid #8fbcbb !important;
-  --n-border-focus: 1px solid #88c0d0 !important;
+  --n-border-hover: 1px solid #94b2cf !important;
+  --n-border-focus: 1px solid #81a1c1 !important;
   --n-color: #2b2e3b !important;
   --n-color-hover: #2b2e3b !important;
   --n-color-focus: #2b2e3b !important;
   --n-text-color: #eceff4 !important;
   --n-placeholder-color: #828ca3 !important;
-  --n-box-shadow-focus: 0 0 0 2px rgba(136, 192, 208, 0.25) !important;
+  --n-box-shadow-focus: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
 }
 
 /* 输入组里的按钮与 36px 的输入框取齐；按钮默认 34px，底边会差 2px。 */
@@ -1363,30 +1363,30 @@ html[data-mower-theme='dark'] .n-input {
 .n-base-selection {
   --n-height: 36px !important;
   --n-border-radius: calc(8px * var(--mower-corner-scale)) !important;
-  --n-border: 1px solid #d8dfea !important;
-  --n-border-hover: 1px solid #5c6f94 !important;
-  --n-border-focus: 1px solid #3e4656 !important;
-  --n-border-active: 1px solid #3e4656 !important;
-  --n-color: #edf1f7 !important;
-  --n-color-active: #edf1f7 !important;
-  --n-box-shadow-focus: 0 0 0 2px rgba(78, 100, 142, 0.22) !important;
-  --n-box-shadow-active: 0 0 0 2px rgba(78, 100, 142, 0.22) !important;
-  --n-text-color: #2a303c !important;
-  --n-placeholder-color: #7b8598 !important;
+  --n-border: 1px solid #e5e0d7 !important;
+  --n-border-hover: 1px solid #a13652 !important;
+  --n-border-focus: 1px solid #8b2942 !important;
+  --n-border-active: 1px solid #8b2942 !important;
+  --n-color: #f5f2ec !important;
+  --n-color-active: #f5f2ec !important;
+  --n-box-shadow-focus: 0 0 0 2px rgba(139, 41, 66, 0.22) !important;
+  --n-box-shadow-active: 0 0 0 2px rgba(139, 41, 66, 0.22) !important;
+  --n-text-color: #2e2b27 !important;
+  --n-placeholder-color: #8c857b !important;
   --n-padding-single: 0 12px !important;
   --n-font-size: 14px !important;
 }
 html[data-mower-theme='dark'] .n-base-selection {
   --n-border: 1px solid #4a5268 !important;
-  --n-border-hover: 1px solid #8fbcbb !important;
-  --n-border-focus: 1px solid #88c0d0 !important;
-  --n-border-active: 1px solid #88c0d0 !important;
+  --n-border-hover: 1px solid #94b2cf !important;
+  --n-border-focus: 1px solid #81a1c1 !important;
+  --n-border-active: 1px solid #81a1c1 !important;
   --n-color: #2b2e3b !important;
   --n-color-active: #2b2e3b !important;
   --n-text-color: #eceff4 !important;
   --n-placeholder-color: #828ca3 !important;
-  --n-box-shadow-focus: 0 0 0 2px rgba(136, 192, 208, 0.25) !important;
-  --n-box-shadow-active: 0 0 0 2px rgba(136, 192, 208, 0.25) !important;
+  --n-box-shadow-focus: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
+  --n-box-shadow-active: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
 }
 
 /* 提升处于聚焦/激活状态输入框的层叠层级，避免被相邻单元格、边框或相邻按钮遮挡 */
