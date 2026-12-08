@@ -393,7 +393,7 @@ const syncLabel = computed(() => {
 
 .growth-hero--compact .growth-hero__title {
   margin-top: 10px;
-  font-size: clamp(32px, 3.4vw, 40px);
+  font-size: clamp(24px, 2.6vw, 32px);
 }
 
 .growth-hero--compact .growth-hero__state {
@@ -425,9 +425,11 @@ const syncLabel = computed(() => {
   position: relative;
   overflow: hidden;
   isolation: isolate;
-  border-radius: calc(26px * var(--mower-corner-scale));
+  border: 1px solid var(--gp-hero-border);
+  border-radius: calc(16px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
-  background: var(--gp-ink-panel);
+  background-color: var(--gp-ink-panel);
+  background-image: linear-gradient(135deg, var(--gp-ink-panel) 0%, var(--gp-ink-panel-2) 100%);
   color: var(--gp-paper-on-ink);
   padding: 30px 32px 0;
 }
@@ -440,7 +442,7 @@ const syncLabel = computed(() => {
   background-position: 52% 30%;
   filter: grayscale(1) contrast(1.05) brightness(0.82);
   mix-blend-mode: luminosity;
-  opacity: 0.42;
+  opacity: var(--gp-hero-art-opacity);
   z-index: -2;
   mask-image: linear-gradient(90deg, transparent 0%, #000 42%, #000 100%);
   pointer-events: none;
@@ -454,7 +456,7 @@ const syncLabel = computed(() => {
   height: 70%;
   background-image: repeating-linear-gradient(
     135deg,
-    rgba(244, 240, 229, 0.06) 0 1px,
+    var(--gp-hero-hatch) 0 1px,
     transparent 1px 10px
   );
   mask-image: linear-gradient(215deg, #000 10%, transparent 68%);
@@ -484,10 +486,10 @@ const syncLabel = computed(() => {
 
 .growth-hero__title {
   margin: 18px 0 0;
-  font-size: clamp(44px, 5.4vw, 72px);
+  font-size: clamp(28px, 3.2vw, 38px);
   font-weight: 700;
-  letter-spacing: -0.035em;
-  line-height: 0.94;
+  letter-spacing: -0.025em;
+  line-height: 1.08;
 }
 
 .growth-hero__title-mark {
@@ -519,7 +521,7 @@ const syncLabel = computed(() => {
   padding: 0 6px;
   border-radius: calc(4px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
-  background: rgba(244, 240, 229, 0.14);
+  background: var(--gp-hero-track-bg);
   font-size: 11px;
   line-height: 18px;
 }
@@ -593,9 +595,9 @@ const syncLabel = computed(() => {
   min-height: 234px;
   padding: 18px 20px;
   border: 1px solid var(--gp-hair-on-ink);
-  border-radius: calc(18px * var(--mower-corner-scale));
+  border-radius: calc(12px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
-  background: linear-gradient(155deg, rgba(244, 240, 229, 0.075), rgba(244, 240, 229, 0.025));
+  background: var(--gp-hero-subcard-bg);
   backdrop-filter: blur(2px);
 }
 
@@ -613,7 +615,6 @@ const syncLabel = computed(() => {
 .growth-hero__stamp {
   color: var(--gp-accent-on-ink);
   border-color: currentColor;
-  transform: rotate(2deg);
 }
 
 .growth-hero__current-body {
@@ -676,7 +677,7 @@ const syncLabel = computed(() => {
   display: block;
   height: 5px;
   border-radius: 999px;
-  background: rgba(244, 240, 229, 0.14);
+  background: var(--gp-hero-track-bg);
 }
 
 .growth-hero__seg.is-done i {
@@ -687,7 +688,7 @@ const syncLabel = computed(() => {
   background: repeating-linear-gradient(
     90deg,
     var(--gp-accent-on-ink) 0 6px,
-    rgba(244, 240, 229, 0.14) 6px 10px
+    var(--gp-hero-track-bg) 6px 10px
   );
 }
 
@@ -748,7 +749,7 @@ const syncLabel = computed(() => {
 }
 
 .growth-hero__readout dd.is-signal {
-  color: #f0a58d;
+  color: var(--gp-hero-signal);
 }
 
 /* 干员剪影条 */
@@ -822,11 +823,11 @@ const syncLabel = computed(() => {
 @media (max-width: 620px) {
   .growth-hero {
     padding: 18px 16px 0;
-    border-radius: calc(20px * var(--mower-corner-scale));
+    border-radius: calc(14px * var(--mower-corner-scale));
     corner-shape: var(--mower-corner-shape);
   }
   .growth-hero__title {
-    font-size: 40px;
+    font-size: 28px;
   }
   .growth-hero__roster {
     display: none;
@@ -834,7 +835,7 @@ const syncLabel = computed(() => {
   .growth-hero__current {
     padding: 14px 15px;
     gap: 12px;
-    border-radius: calc(14px * var(--mower-corner-scale));
+    border-radius: calc(10px * var(--mower-corner-scale));
     corner-shape: var(--mower-corner-shape);
   }
   .growth-hero__readout dd {
@@ -848,7 +849,7 @@ const syncLabel = computed(() => {
   }
   .growth-hero__art {
     width: 120%;
-    opacity: 0.3;
+    opacity: var(--gp-hero-art-opacity);
   }
   .growth-hero__readout dd {
     font-size: 22px;

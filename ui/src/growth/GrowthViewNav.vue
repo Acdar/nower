@@ -96,8 +96,9 @@ const views = computed(() => [
   align-items: center;
   gap: 4px;
   padding: 4px;
+  border: 1px solid var(--gp-hair-soft);
   border-radius: 999px;
-  background: var(--gp-surface-2);
+  background: var(--mower-segment-rail, var(--gp-surface-2));
 }
 
 .growth-viewnav__tab {
@@ -130,8 +131,8 @@ const views = computed(() => [
 }
 
 .growth-viewnav__tab.is-active {
-  background: var(--gp-ink);
-  color: var(--gp-page);
+  background: var(--mower-primary);
+  color: var(--mower-primary-contrast);
 }
 
 .growth-viewnav__meta {
@@ -146,8 +147,8 @@ const views = computed(() => [
 }
 
 .growth-viewnav__tab.is-active .growth-viewnav__meta {
-  background: rgba(244, 240, 229, 0.16);
-  color: var(--gp-page);
+  background: color-mix(in srgb, var(--mower-primary-contrast) 18%, transparent);
+  color: var(--mower-primary-contrast);
 }
 
 .growth-viewnav__tools {

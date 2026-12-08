@@ -871,6 +871,10 @@ function formatCount(value) {
   scroll-snap-align: start;
 }
 
+.gp-overview__cards :deep(.growth-opcard) {
+  box-shadow: inset 0 0 0 1px var(--gp-hair);
+}
+
 .gp-overview__pick-empty {
   margin-top: 4px;
 }

@@ -495,12 +495,12 @@ const historyChart = computed(() => ({
 }
 
 .stat-tabs :deep(.n-tabs-tab--active) {
-  color: var(--gp-ink);
+  color: var(--mower-primary-text, var(--mower-primary));
 }
 
 .stat-tabs :deep(.n-tabs-bar) {
   height: 2px;
-  background: var(--gp-ink);
+  background: var(--mower-primary);
 }
 
 .stat-kpis {
@@ -545,6 +545,7 @@ const historyChart = computed(() => ({
 }
 
 .stat-table {
+  border: 1px solid var(--gp-hair-soft);
   border-radius: calc(12px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
   overflow: hidden;

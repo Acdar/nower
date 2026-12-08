@@ -562,9 +562,9 @@ const rangeText = computed(() => {
 }
 
 .growth-filters__chip.is-active {
-  border-color: var(--gp-ink);
-  background: var(--gp-ink);
-  color: var(--gp-page);
+  border-color: var(--mower-primary);
+  background: var(--mower-primary);
+  color: var(--mower-primary-contrast);
 }
 
 .growth-filters__chip:focus-visible {
@@ -669,8 +669,8 @@ const rangeText = computed(() => {
 }
 
 .growth-pager__page.is-active {
-  background: var(--gp-ink);
-  color: var(--gp-page);
+  background: var(--mower-primary);
+  color: var(--mower-primary-contrast);
 }
 
 .growth-pager__step:disabled {

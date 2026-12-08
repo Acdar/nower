@@ -373,7 +373,7 @@ th.stage-column {
 }
 
 .today-header {
-  color: #d03050;
+  color: var(--mower-primary-text, var(--mower-primary));
 }
 
 .today-dot {
@@ -382,7 +382,7 @@ th.stage-column {
   height: 5px;
   margin-left: 2px;
   border-radius: 50%;
-  background: #d03050;
+  background: var(--mower-primary);
   vertical-align: 2px;
 }
 

@@ -759,7 +759,7 @@ watch([maa_weekly_plan_active, () => resourceVersion.info.current_version], load
                 <n-tag
                   v-for="(stage, index) in previewResult.stages"
                   :key="`selected-${stage}-${index}`"
-                  type="success"
+                  type="primary"
                   :class="{ 'weekly-stage-tag': stageIcons(stage).length }"
                 >
                   <img

@@ -24,6 +24,7 @@
         @click.stop
       >
         <n-button
+          class="help-button"
           tertiary
           circle
           size="tiny"
@@ -159,5 +160,29 @@ onBeforeUnmount(() => {
   display: inline-flex;
   vertical-align: middle;
   flex-shrink: 0;
+  color: inherit;
+}
+
+.help :deep(.help-button.n-button) {
+  --n-color: color-mix(in srgb, currentColor 11%, transparent);
+  --n-color-hover: color-mix(in srgb, currentColor 18%, transparent);
+  --n-color-pressed: color-mix(in srgb, currentColor 24%, transparent);
+  --n-color-focus: color-mix(in srgb, currentColor 18%, transparent);
+  --n-text-color: inherit;
+  --n-text-color-hover: inherit;
+  --n-text-color-pressed: inherit;
+  --n-text-color-focus: inherit;
+  color: inherit;
+  box-shadow: none;
+}
+
+.help :deep(.help-button .n-icon) {
+  opacity: 0.72;
+  transition: opacity 140ms ease;
+}
+
+.help :deep(.help-button:hover .n-icon),
+.help :deep(.help-button:focus-visible .n-icon) {
+  opacity: 1;
 }
 </style>

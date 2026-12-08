@@ -314,7 +314,12 @@
               :aria-pressed="settingsTab === prof"
               @click="settingsTab = prof"
             >
-              {{ prof }}
+              <GrowthGameIcon
+                class="route-drawer__prof-icon"
+                kind="profession"
+                :value="profCodeByName[prof]"
+              />
+              <span>{{ prof }}</span>
             </button>
           </nav>
 
@@ -680,6 +685,7 @@ import { useMasteryStore } from '@/stores/mastery'
 import MasterySupports from '@/components/MasterySupports.vue'
 import MasteryProfessionTrainers from '@/components/MasteryProfessionTrainers.vue'
 import GrowthHero from '@/growth/GrowthHero.vue'
+import GrowthGameIcon from '@/growth/GrowthGameIcon.vue'
 import GrowthViewNav from '@/growth/GrowthViewNav.vue'
 import GrowthOverview from '@/growth/GrowthOverview.vue'
 import GrowthOperatorGrid from '@/growth/GrowthOperatorGrid.vue'
@@ -740,6 +746,9 @@ const profMap = {
   SPECIAL: '特种',
   PIONEER: '先锋'
 }
+const profCodeByName = Object.fromEntries(
+  Object.entries(profMap).map(([code, name]) => [name, code])
+)
 
 const rarityOptions = [
   { label: '6★', value: 6 },
@@ -2639,7 +2648,7 @@ async function loadOperators() {
 
 .route-drawer {
   display: grid;
-  grid-template-columns: 124px minmax(0, 1fr);
+  grid-template-columns: 188px minmax(0, 1fr);
   gap: 20px;
   align-items: start;
 }
@@ -2649,26 +2658,42 @@ async function loadOperators() {
   top: 0;
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  padding: 4px;
+  gap: 4px;
+  padding: 6px;
+  border: 1px solid var(--gp-hair-soft);
   border-radius: calc(12px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
-  background: var(--gp-surface-2);
+  background: var(--mower-sidebar-surface, var(--gp-surface-2));
 }
 
 .route-drawer__prof {
-  height: 32px;
-  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 36px;
+  padding: 0 12px;
   border: 0;
-  border-radius: calc(8px * var(--mower-corner-scale));
+  border-radius: calc(10px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
   background: transparent;
-  color: var(--gp-muted);
+  color: var(--gp-ink-2);
   font: inherit;
-  font-size: 12px;
-  font-weight: 650;
+  font-size: 14px;
+  font-weight: 500;
   text-align: left;
   cursor: pointer;
+}
+
+.route-drawer__prof-icon {
+  width: 20px;
+  height: 20px;
+  opacity: 0.85;
+}
+
+.route-drawer__prof:hover .route-drawer__prof-icon,
+.route-drawer__prof.is-active .route-drawer__prof-icon {
+  opacity: 1;
 }
 
 .route-drawer__prof:hover {
@@ -2677,8 +2702,9 @@ async function loadOperators() {
 }
 
 .route-drawer__prof.is-active {
-  background: var(--gp-ink);
-  color: var(--gp-page);
+  background: var(--mower-primary-block, var(--gp-accent-block));
+  color: var(--mower-primary-text, var(--gp-accent-ink));
+  font-weight: 600;
 }
 
 .route-drawer__body {
@@ -2962,6 +2988,7 @@ async function loadOperators() {
 
   .route-drawer__prof {
     flex: none;
+    width: auto;
     text-align: center;
   }
 

@@ -579,9 +579,20 @@ const logBackground = useLogBackgroundStore()
 watch(theme, (value) => logBackground.setTheme(value), { immediate: true })
 const setTheme = useThemeSelection(themePreference, theme)
 provide(themeSelectionKey, setTheme)
-// Also applied to the page drawer, which teleports out of the provider element.
+// Also applied to the document root and provider so teleported modals, popovers, and :root rules resolve --mower-*.
 const mowerCssVariables = computed(() =>
   theme.value === 'dark' ? mowerDarkCssVariables : mowerLightCssVariables
+)
+watch(
+  mowerCssVariables,
+  (vars) => {
+    const rootStyle = document.documentElement?.style
+    if (!rootStyle?.setProperty) return
+    for (const [key, value] of Object.entries(vars)) {
+      rootStyle.setProperty(key, value)
+    }
+  },
+  { immediate: true, flush: 'sync' }
 )
 // 鼠标滚轮在整个界面平滑滚动，规则见 utils/smoothScroll.js。
 let removeSmoothWheel = () => {}
@@ -1106,6 +1117,9 @@ onBeforeUnmount(() => {
   disposeModalDrag?.()
   windowShell.dispose()
   document.documentElement.classList.remove('mower-theme-changing')
+  for (const key of Object.keys(mowerCssVariables.value)) {
+    document.documentElement?.style?.removeProperty?.(key)
+  }
   delete document.documentElement.dataset.windowShellTheme
   delete document.documentElement.dataset.mowerTheme
 })
@@ -1341,6 +1355,11 @@ html[data-window-shell-theme='dark'] .provider--window-shell {
   --n-text-color: #2e2b27 !important;
   --n-placeholder-color: #8c857b !important;
   --n-box-shadow-focus: 0 0 0 2px rgba(139, 41, 66, 0.22) !important;
+  --n-color-disabled: #f5f2ec !important;
+  --n-border-disabled: 1px solid #e5e0d7 !important;
+  --n-text-color-disabled: #2e2b27 !important;
+  --n-placeholder-color-disabled: #8c857b !important;
+  --n-icon-color-disabled: #8c857b !important;
 }
 html[data-mower-theme='dark'] .n-input {
   --n-border: 1px solid #4a5268 !important;
@@ -1352,6 +1371,11 @@ html[data-mower-theme='dark'] .n-input {
   --n-text-color: #eceff4 !important;
   --n-placeholder-color: #828ca3 !important;
   --n-box-shadow-focus: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
+  --n-color-disabled: #2b2e3b !important;
+  --n-border-disabled: 1px solid #4a5268 !important;
+  --n-text-color-disabled: #eceff4 !important;
+  --n-placeholder-color-disabled: #828ca3 !important;
+  --n-icon-color-disabled: #828ca3 !important;
 }
 
 /* 输入组里的按钮与 36px 的输入框取齐；按钮默认 34px，底边会差 2px。 */
@@ -1375,6 +1399,10 @@ html[data-mower-theme='dark'] .n-input {
   --n-placeholder-color: #8c857b !important;
   --n-padding-single: 0 12px !important;
   --n-font-size: 14px !important;
+  --n-color-disabled: #f5f2ec !important;
+  --n-text-color-disabled: #2e2b27 !important;
+  --n-placeholder-color-disabled: #8c857b !important;
+  --n-arrow-color-disabled: #8c857b !important;
 }
 html[data-mower-theme='dark'] .n-base-selection {
   --n-border: 1px solid #4a5268 !important;
@@ -1387,6 +1415,19 @@ html[data-mower-theme='dark'] .n-base-selection {
   --n-placeholder-color: #828ca3 !important;
   --n-box-shadow-focus: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
   --n-box-shadow-active: 0 0 0 2px rgba(129, 161, 193, 0.25) !important;
+  --n-color-disabled: #2b2e3b !important;
+  --n-text-color-disabled: #eceff4 !important;
+  --n-placeholder-color-disabled: #828ca3 !important;
+  --n-arrow-color-disabled: #828ca3 !important;
+}
+
+.n-input.n-input--disabled,
+.n-base-selection.n-base-selection--disabled {
+  opacity: 0.5;
+}
+html[data-mower-theme='dark'] .n-input.n-input--disabled,
+html[data-mower-theme='dark'] .n-base-selection.n-base-selection--disabled {
+  opacity: 0.38;
 }
 
 /* 提升处于聚焦/激活状态输入框的层叠层级，避免被相邻单元格、边框或相邻按钮遮挡 */

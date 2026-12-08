@@ -431,7 +431,7 @@ function stopKeydownPropagation(event) {
   transform: translateY(-2px);
   box-shadow:
     inset 0 0 0 1px var(--gp-hair),
-    0 18px 34px -28px rgba(20, 20, 22, 0.55);
+    var(--mower-shadow-1);
 }
 .growth-opcard:focus-visible {
   outline: 2px solid var(--gp-accent);
@@ -691,7 +691,7 @@ function stopKeydownPropagation(event) {
   pointer-events: none;
 }
 .growth-opcard.is-planned {
-  background: color-mix(in srgb, var(--opcard-surface) 96%, var(--gp-ink));
+  background: color-mix(in srgb, var(--mower-primary) 7%, var(--opcard-surface));
 }
 .growth-opcard.is-survey-match {
   box-shadow: inset 0 0 0 1px var(--gp-accent);

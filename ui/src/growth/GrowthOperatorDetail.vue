@@ -480,7 +480,7 @@ function skillStatusType(status) {
   flex-direction: column;
   max-height: calc(100dvh - 92px);
   min-width: 0;
-  border-radius: calc(22px * var(--mower-corner-scale));
+  border-radius: calc(16px * var(--mower-corner-scale));
   corner-shape: var(--mower-corner-shape);
   background: var(--gp-surface);
   box-shadow: inset 0 0 0 1px var(--gp-hair-soft);
@@ -803,14 +803,14 @@ function skillStatusType(status) {
 }
 
 .growth-dossier__target.is-active {
-  background: var(--gp-ink);
-  color: var(--gp-page);
+  background: var(--mower-primary);
+  color: var(--mower-primary-contrast);
 }
 
 /* 悬停时保留选中态的主题对比色。 */
 .growth-dossier__target.is-active:hover:not(:disabled) {
-  background: var(--gp-ink-2);
-  color: var(--gp-page);
+  background: var(--mower-primary-hover);
+  color: var(--mower-primary-contrast);
 }
 
 .growth-dossier__target:disabled {

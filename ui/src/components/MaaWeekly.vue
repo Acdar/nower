@@ -227,7 +227,7 @@ function renderStageTag(plan) {
       NTag,
       {
         class: stageIcons(option.value).length ? 'weekly-stage-tag' : undefined,
-        type: isToday(plan.weekday) ? 'success' : 'default',
+        type: isToday(plan.weekday) ? 'primary' : 'default',
         closable: true,
         bordered: false,
         onMousedown: (event) => {
@@ -440,7 +440,7 @@ function cancelCopyDialogLongPress() {
         </span>
         <help-text label="周计划说明">
           <div>支持 MAA 支持的所有关卡。</div>
-          <div>列表与表格编辑同一份配置；今天的日期和关卡以绿色标出。</div>
+          <div>列表与表格编辑同一份配置；今天的日期和关卡以主题色标出。</div>
           <div>列表中可手动输入关卡；右键（或长按）关卡标签可追加到其他日期。</div>
           <div>表格中点击格子切换“打”，活动关卡跟随资源包动态加入表格。</div>
           <div>库存选关随方案分别保存，规则只作用于已选择的关卡，不会自动加入关卡。</div>
@@ -849,7 +849,7 @@ function cancelCopyDialogLongPress() {
     text-indent: 12px;
   }
 
-  /* 今天所在的一行：浅绿色底。 */
+  /* 今天所在的一行：浅主题色底。 */
   tr.weekly-today td {
     background: color-mix(in srgb, var(--mower-primary) 6%, transparent);
   }
@@ -865,7 +865,7 @@ function cancelCopyDialogLongPress() {
 }
 
 /* 日期标签和同一行的选择框、输入框用同样的圆角，高度接近，圆角才显得一致。
-   今天的标签描绿边、写绿字，和今天的关卡标签同色，一眼能看出今天刷什么。 */
+   今天的标签描主题色边、写主题色字，和今天的关卡标签同色，一眼能看出今天刷什么。 */
 .weekday-pill {
   display: inline-flex;
   box-sizing: border-box;
