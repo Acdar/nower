@@ -191,9 +191,13 @@
                   <ConfigSaveNotice />
                   <CrashRecoveryNotice v-if="loaded" />
                   <router-view v-if="loaded" v-slot="{ Component }">
-                    <keep-alive :include="['ConfigurationPage', 'TaskConfigPage', 'SettingsPage']">
-                      <component :is="Component" @vue:mounted="releaseBoot('first-page')" />
-                    </keep-alive>
+                    <Transition name="page-switch" mode="out-in">
+                      <keep-alive
+                        :include="['ConfigurationPage', 'TaskConfigPage', 'SettingsPage']"
+                      >
+                        <component :is="Component" @vue:mounted="releaseBoot('first-page')" />
+                      </keep-alive>
+                    </Transition>
                   </router-view>
                   <component :is="Feedback" v-if="Feedback" v-model:show="showFeedback" />
                   <FormLoadNotice
@@ -1469,6 +1473,33 @@ html.mower-theme-transition::view-transition-new(root) {
   html.mower-theme-transition::view-transition-old(root),
   html.mower-theme-transition::view-transition-new(root) {
     animation: none;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .page-switch-enter-active {
+    will-change: opacity, transform;
+    transition:
+      opacity 190ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 190ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .page-switch-leave-active {
+    will-change: opacity, transform;
+    pointer-events: none;
+    transition:
+      opacity 110ms ease-in,
+      transform 110ms ease-in;
+  }
+
+  .page-switch-enter-from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+
+  .page-switch-leave-to {
+    opacity: 0;
+    transform: translateY(-4px);
   }
 }
 
