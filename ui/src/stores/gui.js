@@ -8,6 +8,8 @@ const validDisplay = (value) => value === 'version' || value === 'channel'
 const validLanguage = (value) => value === 'zh' || value === 'en'
 const validLayout = (value) => value === 'checklist' || value === 'waterfall'
 const validTaskQueueDisplay = (value) => value === 'portraits' || value === 'names'
+const DEFAULT_RUNNING_LOG_MODE = 'modern'
+const validRunningLogMode = (value) => value === 'modern' || value === 'classic'
 const validReportMode = (value) => value === 'standard' || value === 'stock'
 const validHalloweenMode = (value) => value === 'auto' || value === 'on' || value === 'off'
 const validConfigurationLayout = (value) => value === 'separate' || value === 'combined'
@@ -43,6 +45,7 @@ export const useGuiStore = defineStore('gui', () => {
   // 旧版全部设置的显示方式；保留读写以兼容已保存的偏好，页面不再使用。
   const taskSettingsLayout = ref('checklist')
   const taskQueueDisplay = ref('portraits')
+  const runningLogMode = ref(DEFAULT_RUNNING_LOG_MODE)
   const runningLogLayout = ref(DEFAULT_RUNNING_LOG_LAYOUT)
   const runningLogLayoutDialogOpen = ref(false)
 
@@ -66,6 +69,7 @@ export const useGuiStore = defineStore('gui', () => {
   const saving = ref(false)
   const layoutSaving = ref(false)
   const taskQueueDisplaySaving = ref(false)
+  const runningLogModeSaving = ref(false)
   const runningLogLayoutSaving = ref(false)
   const watermarkSaving = ref(false)
   const reportModeSaving = ref(false)
@@ -75,6 +79,7 @@ export const useGuiStore = defineStore('gui', () => {
   const error = ref('')
   const layoutError = ref('')
   const taskQueueDisplayError = ref('')
+  const runningLogModeError = ref('')
   const runningLogLayoutError = ref('')
   const watermarkError = ref('')
   const reportModeError = ref('')
@@ -88,6 +93,7 @@ export const useGuiStore = defineStore('gui', () => {
       saving.value ||
       layoutSaving.value ||
       taskQueueDisplaySaving.value ||
+      runningLogModeSaving.value ||
       runningLogLayoutSaving.value ||
       watermarkSaving.value ||
       reportModeSaving.value ||
@@ -105,6 +111,7 @@ export const useGuiStore = defineStore('gui', () => {
   let failedLanguage = null
   let failedLayout = null
   let failedTaskQueueDisplay = null
+  let failedRunningLogMode = null
   let failedWatermark = null
   let failedReportMode = null
   let failedHalloweenMode = null
@@ -118,6 +125,7 @@ export const useGuiStore = defineStore('gui', () => {
     error.value = ''
     layoutError.value = ''
     taskQueueDisplayError.value = ''
+    runningLogModeError.value = ''
     runningLogLayoutError.value = ''
     watermarkError.value = ''
     reportModeError.value = ''
@@ -139,6 +147,8 @@ export const useGuiStore = defineStore('gui', () => {
           data.task_queue_display !== undefined &&
           !validTaskQueueDisplay(data.task_queue_display)
         )
+          throw new Error()
+        if (data.running_log_mode !== undefined && !validRunningLogMode(data.running_log_mode))
           throw new Error()
         if (data.watermark_visible !== undefined && typeof data.watermark_visible !== 'boolean')
           throw new Error()
@@ -163,6 +173,7 @@ export const useGuiStore = defineStore('gui', () => {
         softwareVersionLanguage.value = data.software_version_language ?? 'en'
         taskSettingsLayout.value = data.task_settings_layout ?? 'checklist'
         taskQueueDisplay.value = data.task_queue_display ?? 'portraits'
+        runningLogMode.value = data.running_log_mode ?? DEFAULT_RUNNING_LOG_MODE
         runningLogLayout.value = isValidRunningLogLayout(data.running_log_layout)
           ? data.running_log_layout
           : DEFAULT_RUNNING_LOG_LAYOUT
@@ -179,6 +190,7 @@ export const useGuiStore = defineStore('gui', () => {
         error.value = '软件版本显示偏好读取失败，请重试。'
         layoutError.value = '全部设置显示偏好读取失败，请重试。'
         taskQueueDisplayError.value = '任务列表显示方式读取失败，请重试。'
+        runningLogModeError.value = '运行日志界面模式读取失败，请重试。'
         runningLogLayoutError.value = '运行日志布局偏好读取失败，请重试。'
         watermarkError.value = '版本水印设置读取失败，请重试。'
         reportModeError.value = '基建报表显示偏好读取失败，请重试。'
@@ -314,6 +326,36 @@ export const useGuiStore = defineStore('gui', () => {
 
   function retryTaskQueueDisplay() {
     return loaded.value ? setTaskQueueDisplay(failedTaskQueueDisplay) : load()
+  }
+
+  async function setRunningLogMode(value) {
+    if (displayDisabled.value || !validRunningLogMode(value)) return false
+    if (value === runningLogMode.value) return true
+    const previous = runningLogMode.value
+    runningLogMode.value = value
+    runningLogModeSaving.value = true
+    runningLogModeError.value = ''
+    failedRunningLogMode = null
+    try {
+      const { data } = await axios.put(
+        appearanceUrl,
+        { running_log_mode: value },
+        { timeout: 5000 }
+      )
+      if (data?.running_log_mode !== value) throw new Error()
+      return true
+    } catch {
+      runningLogMode.value = previous
+      failedRunningLogMode = value
+      runningLogModeError.value = '运行日志界面模式保存失败，已恢复原来的显示。请重试。'
+      return false
+    } finally {
+      runningLogModeSaving.value = false
+    }
+  }
+
+  function retryRunningLogMode() {
+    return loaded.value ? setRunningLogMode(failedRunningLogMode) : load()
   }
 
   async function setRunningLogLayout(value) {
@@ -510,6 +552,7 @@ export const useGuiStore = defineStore('gui', () => {
     softwareVersionLanguage,
     taskSettingsLayout,
     taskQueueDisplay,
+    runningLogMode,
     runningLogLayout,
     runningLogLayoutDialogOpen,
     openRunningLogLayoutDialog,
@@ -526,6 +569,7 @@ export const useGuiStore = defineStore('gui', () => {
     saving,
     layoutSaving,
     taskQueueDisplaySaving,
+    runningLogModeSaving,
     runningLogLayoutSaving,
     watermarkSaving,
     reportModeSaving,
@@ -535,6 +579,7 @@ export const useGuiStore = defineStore('gui', () => {
     error,
     layoutError,
     taskQueueDisplayError,
+    runningLogModeError,
     runningLogLayoutError,
     watermarkError,
     reportModeError,
@@ -552,6 +597,7 @@ export const useGuiStore = defineStore('gui', () => {
     setSoftwareVersionLanguage,
     setTaskSettingsLayout,
     setTaskQueueDisplay,
+    setRunningLogMode,
     setRunningLogLayout,
     setBaseReportMode,
     setHalloweenMode,
@@ -563,6 +609,7 @@ export const useGuiStore = defineStore('gui', () => {
     retry,
     retryTaskSettingsLayout,
     retryTaskQueueDisplay,
+    retryRunningLogMode,
     retryReportMode,
     retryHalloweenMode,
     retryWatermarkVisible,

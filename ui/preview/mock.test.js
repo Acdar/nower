@@ -241,6 +241,7 @@ describe('offline preview', () => {
       base_report_mode: 'standard',
       halloween_mode: 'auto',
       task_queue_display: 'portraits',
+      running_log_mode: 'modern',
       running_log_layout: 'right_rail'
     })
     await client.put('/gui/appearance', { task_settings_layout: 'waterfall' })
@@ -278,6 +279,7 @@ describe('offline preview', () => {
       base_report_mode: 'standard',
       halloween_mode: 'auto',
       task_queue_display: 'portraits',
+      running_log_mode: 'modern',
       running_log_layout: customLayout
     })
     expect(data.config).toEqual(originalConfig)
@@ -290,6 +292,7 @@ describe('offline preview', () => {
       base_report_mode: 'standard',
       halloween_mode: 'auto',
       task_queue_display: 'portraits',
+      running_log_mode: 'modern',
       running_log_layout: 'right_rail'
     })
     expect(data.appearance).toEqual({
@@ -305,6 +308,7 @@ describe('offline preview', () => {
       base_report_mode: 'standard',
       halloween_mode: 'auto',
       task_queue_display: 'portraits',
+      running_log_mode: 'modern',
       running_log_layout: 'right_rail'
     })
   })
@@ -349,7 +353,10 @@ describe('offline preview', () => {
     { halloween_mode: 'on', software_version_display: 'invalid' },
     { running_log_layout: null },
     { running_log_layout: 'custom:split:daily,log,screenshot,tasks|' },
-    { running_log_layout: 'custom:single:daily,daily,log,tasks', task_queue_display: 'names' }
+    { running_log_layout: 'custom:single:daily,daily,log,tasks', task_queue_display: 'names' },
+    { running_log_mode: null },
+    { running_log_mode: 'console' },
+    { running_log_mode: 'classic', task_queue_display: 'invalid' }
   ])('rejects invalid appearance update %j without partial writes', async (payload) => {
     const data = createPreviewData({})
     const original = structuredClone(data.appearance)

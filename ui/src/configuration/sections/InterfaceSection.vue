@@ -25,6 +25,9 @@ const config = useConfigStore()
 const gui = useGuiStore()
 const { theme, webview, runtime_platform } = storeToRefs(config)
 const {
+  runningLogMode,
+  runningLogModeSaving,
+  runningLogModeError,
   taskQueueDisplay,
   taskQueueDisplaySaving,
   taskQueueDisplayError,
@@ -45,6 +48,18 @@ const themeOptions = [
   { value: 'light', label: '亮色', icon: SunIcon },
   { value: 'dark', label: '暗色', icon: MoonIcon },
   { value: 'system', label: '跟随系统', icon: SystemIcon }
+]
+const runningLogModeOptions = [
+  {
+    value: 'modern',
+    label: '新版控制台',
+    description: '默认展示巡航 HUD 与清晰立绘，可随时展开基建地图与统一时间轴。'
+  },
+  {
+    value: 'classic',
+    label: '原版日志',
+    description: '保留经典的日志输出、任务列表与自定义分栏布局。'
+  }
 ]
 const taskQueueOptions = [
   { value: 'portraits', label: '头像' },
@@ -250,6 +265,55 @@ onUnmounted(() => window.removeEventListener('pywebviewready', loadWindow))
 
     <SettingsGroup anchor="log" title="运行日志">
       <SettingsRow
+        label="运行日志界面"
+        description="选择新版巡航控制台，或切换回原版运行日志界面。"
+        data-settings-keywords="运行日志 新版 原版 经典 控制台 巡航 HUD"
+      >
+        <SettingsPreviewChoice
+          :value="runningLogMode"
+          :options="runningLogModeOptions"
+          :disabled="displayDisabled"
+          :busy="runningLogModeSaving"
+          label="运行日志界面"
+          @update:value="gui.setRunningLogMode"
+        >
+          <template #preview="{ option }">
+            <span v-if="option.value === 'modern'" class="mode-preview mode-preview--modern">
+              <span class="mode-preview-art" />
+              <span class="mode-preview-hud">
+                <span class="mode-preview-ring" />
+                <span class="mode-preview-lines">
+                  <span class="mode-preview-line mode-preview-line--short" />
+                  <span class="mode-preview-line" />
+                </span>
+              </span>
+            </span>
+            <span v-else class="mode-preview mode-preview--classic">
+              <span class="mode-preview-pane">
+                <span class="mode-preview-line" />
+                <span class="mode-preview-line mode-preview-line--short" />
+                <span class="mode-preview-line" />
+              </span>
+              <span class="mode-preview-rail">
+                <span class="mode-preview-box" />
+                <span class="mode-preview-box" />
+              </span>
+            </span>
+          </template>
+        </SettingsPreviewChoice>
+        <template v-if="runningLogModeError" #extra>
+          <n-alert type="error" :show-icon="false" role="alert">
+            {{ runningLogModeError }}
+            <n-button
+              text
+              :disabled="gui.loading || (gui.loaded && displayDisabled)"
+              @click="gui.retryRunningLogMode"
+              >重试</n-button
+            >
+          </n-alert>
+        </template>
+      </SettingsRow>
+      <SettingsRow
         label="任务列表显示"
         description="运行日志页的任务列表中，干员显示为头像还是名字。"
       >
@@ -400,6 +464,101 @@ onUnmounted(() => window.removeEventListener('pywebviewready', loadWindow))
   border-radius: 4px;
   background: var(--tp-card);
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--tp-bar) 60%, transparent);
+}
+
+/* 运行日志界面缩略图：新版控制台展示立绘与左下角巡航 HUD；原版日志展示双栏卡片布局。 */
+.mode-preview {
+  position: relative;
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  background: color-mix(in srgb, var(--mower-text) 4%, var(--mower-surface));
+}
+
+.mode-preview--modern {
+  align-items: flex-end;
+  padding: 6px;
+}
+
+.mode-preview-art {
+  position: absolute;
+  top: 6px;
+  right: 8px;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle,
+    color-mix(in srgb, var(--mower-primary) 34%, transparent) 0%,
+    transparent 70%
+  );
+}
+
+.mode-preview-hud {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 78%;
+  padding: 4px 6px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--mower-surface) 88%, transparent);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mower-primary) 26%, transparent);
+}
+
+.mode-preview-ring {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid color-mix(in srgb, var(--mower-primary) 78%, transparent);
+  border-radius: 50%;
+}
+
+.mode-preview-lines {
+  display: grid;
+  flex: 1 1 auto;
+  gap: 3px;
+}
+
+.mode-preview-line {
+  height: 4px;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--mower-text) 30%, transparent);
+}
+
+.mode-preview-line--short {
+  width: 62%;
+  background: color-mix(in srgb, var(--mower-primary) 55%, transparent);
+}
+
+.mode-preview--classic {
+  gap: 5px;
+  padding: 6px;
+}
+
+.mode-preview-pane {
+  display: grid;
+  flex: 1 1 auto;
+  align-content: center;
+  gap: 4px;
+  padding: 5px;
+  border-radius: 4px;
+  background: var(--mower-surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mower-text) 10%, transparent);
+}
+
+.mode-preview-rail {
+  display: grid;
+  flex: 0 0 36%;
+  grid-template-rows: 1fr 1fr;
+  gap: 4px;
+}
+
+.mode-preview-box {
+  border-radius: 4px;
+  background: var(--mower-surface);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--mower-text) 10%, transparent);
 }
 
 /* 任务列表的缩略图：时间条加干员头像（圆）或干员名（文字条），颜色跟随当前主题。 */

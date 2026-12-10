@@ -70,6 +70,32 @@ describe('shared GUI appearance preferences', () => {
     expect(reloaded.taskQueueDisplay).toBe('names')
   })
 
+  it('saves running log mode choice, rolls back on failure, and restores on reload', async () => {
+    const { store } = createStore()
+    expect(store.runningLogMode).toBe('modern')
+    expect(await store.setRunningLogMode('classic')).toBe(false)
+    await store.load()
+
+    axios.put.mockRejectedValueOnce(new Error('save failed'))
+    expect(await store.setRunningLogMode('classic')).toBe(false)
+    expect(store.runningLogMode).toBe('modern')
+    expect(store.runningLogModeError).toContain('已恢复原来的显示')
+
+    expect(await store.retryRunningLogMode()).toBe(true)
+    expect(store.runningLogMode).toBe('classic')
+    expect(axios.put).toHaveBeenLastCalledWith(
+      expect.stringMatching(/\/gui\/appearance$/),
+      { running_log_mode: 'classic' },
+      { timeout: 5000 }
+    )
+    axios.get.mockResolvedValueOnce({
+      data: { software_version_display: 'version', running_log_mode: 'classic' }
+    })
+    const { store: reloaded } = createStore()
+    expect(await reloaded.load()).toBe(true)
+    expect(reloaded.runningLogMode).toBe('classic')
+  })
+
   it('saves running log layout choice and restores it on a later load', async () => {
     const { store } = createStore()
     const layout = 'custom:split:log,daily|screenshot,tasks'

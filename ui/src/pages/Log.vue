@@ -45,6 +45,7 @@ import { createScreenshotPreview } from '@/utils/screenshotPreview'
 import { windowMinimizedKey } from '@/window-shell/context.js'
 import { bootRevealed, holdBoot } from '@/boot/bootScreen'
 import StartSchedule from '@/components/StartSchedule.vue'
+import LogConsoleView from '@/components/LogConsoleView.vue'
 import LogOutput from '@/components/LogOutput.vue'
 import LogDailyStatus from '@/components/LogDailyStatus.vue'
 import LogOperator from '@/components/LogOperator.vue'
@@ -68,7 +69,23 @@ const logBackground = useLogBackgroundStore()
 const workspace = useLogWorkspaceStore()
 const startup_reveal = ref(!workspace.visited)
 const page_visible = ref(!document.hidden)
-const { taskQueueDisplay, runningLogLayout } = storeToRefs(useGuiStore())
+const gui_store = useGuiStore()
+const {
+  taskQueueDisplay,
+  runningLogLayout,
+  runningLogMode,
+  displayDisabled: gui_display_disabled
+} = storeToRefs(gui_store)
+const is_modern_log = computed(() => runningLogMode.value === 'modern')
+const {
+  consoleExpanded: console_expanded,
+  consoleTab: console_tab,
+  consoleSelectedRoom: console_selected_room,
+  consoleNoiseReduction: console_noise_reduction
+} = storeToRefs(workspace)
+function toggle_running_log_mode() {
+  void gui_store.setRunningLogMode(is_modern_log.value ? 'classic' : 'modern')
+}
 const { operators, plan } = storeToRefs(usePlanStore())
 const operator_names = computed(() => operators.value.map((operator) => operator.value))
 const mastery_icons = [mastery0, mastery1, mastery2, mastery3]
@@ -198,6 +215,14 @@ watch(
   { immediate: true, flush: 'sync' }
 )
 const log_layout = ref(null)
+watch(log_layout, (container) => {
+  if (!container) return
+  layoutObserver?.observe(container, { box: 'border-box' })
+  void nextTick(apply_log_layout)
+})
+watch(is_modern_log, () => {
+  finish_log_view_transition()
+})
 const action_bar = ref(null)
 const action_group = ref(null)
 const IDLE_MOTION = { duration: 560, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
@@ -864,7 +889,9 @@ const daily_view_visible = computed(() => daily_toggle_available.value && daily_
 const daily_slot = computed(() => (daily_view_visible.value ? 'alternate' : 'header'))
 const daily_status_enabled = computed(
   () =>
-    show_daily_tasks.value && running.value && (uses_saved_order.value || daily_view_visible.value)
+    show_daily_tasks.value &&
+    running.value &&
+    (is_modern_log.value || uses_saved_order.value || daily_view_visible.value)
 )
 watch(daily_toggle_available, (available) => {
   if (!available) daily_view_selected.value = false
@@ -902,6 +929,12 @@ const displayed_daily_items = computed(() =>
 )
 const displayed_daily_game_day = computed(() =>
   daily_view_visible.value ? daily_status.value?.game_day : daily_overview.value.gameDay
+)
+const modern_daily_items = computed(() =>
+  is_modern_log.value ? daily_items.value : displayed_daily_items.value
+)
+const modern_daily_game_day = computed(
+  () => daily_status.value?.game_day ?? displayed_daily_game_day.value
 )
 watch(
   () => daily_overview.value.items.length,
@@ -1260,7 +1293,16 @@ watch(
 )
 
 // 深色背景上的浅色立绘更显眼，透明度略低于浅色主题，避免干扰日志文字。
+// 新版巡航 HUD 保留高透明度展示立绘；展开基建控制台后降回阅读透明度。
 const bg_opacity = computed(() => {
+  if (is_modern_log.value) {
+    if (!console_expanded.value) {
+      const base = theme.value == 'light' ? 0.86 : 0.9
+      return mobile.value ? 0.78 : base
+    }
+    const base = theme.value == 'light' ? 0.34 : 0.4
+    return mobile.value ? 0.24 : base
+  }
   const opacity = theme.value == 'light' ? 0.3 : 0.36
   return mobile.value ? opacity * 0.6 : opacity
 })
@@ -1538,13 +1580,16 @@ async function db_delete(keys) {
   <div
     class="home-container"
     :class="{
+      'home-container--modern': is_modern_log,
+      'home-container--console-open': is_modern_log && console_expanded,
       'home-container--mobile': mobile,
       'home-container--pending': log_pending,
       'home-container--booting': !bootRevealed,
-      'home-container--idle': log_idle,
-      'home-container--rail': rail_mode,
-      'home-container--log-right': rail_mode && log_column_on_right,
-      'home-container--log-in-rail': rail_mode && screenshot_column_on_left !== log_column_on_right
+      'home-container--idle': log_idle && !is_modern_log,
+      'home-container--rail': !is_modern_log && rail_mode,
+      'home-container--log-right': !is_modern_log && rail_mode && log_column_on_right,
+      'home-container--log-in-rail':
+        !is_modern_log && rail_mode && screenshot_column_on_left !== log_column_on_right
     }"
     :aria-busy="log_pending || null"
   >
@@ -1553,13 +1598,44 @@ async function db_delete(keys) {
       :class="{
         'log-bg--waiting': !bg_shown,
         'log-bg--entering': bg_entering,
-        'log-bg--expand-rail': rail_entry === 'expand'
+        'log-bg--expand-rail': !is_modern_log && rail_entry === 'expand'
       }"
       :style="{ backgroundImage: `url('${logBackground.url}')` }"
       aria-hidden="true"
       @animationend.self="finish_bg_entry"
     ></div>
+    <LogConsoleView
+      v-if="is_modern_log"
+      class="log-console-shell"
+      :plan="plan"
+      :operator-names="operator_names"
+      :log-lines="log_lines"
+      :task-list="task_list"
+      :plan-condition="plan_condition"
+      :daily-items="modern_daily_items"
+      :daily-game-day="modern_daily_game_day"
+      :daily-loading="daily_status_loading"
+      :show-daily-tasks="show_daily_tasks"
+      :log-date="log_date"
+      :sc-preview="sc_preview"
+      :sc-blob="sc_blob"
+      :running="running"
+      :waiting="waiting"
+      :maintenance-pause="maintenance_pause"
+      :stop-after-round="stop_after_round"
+      :log-idle="log_idle"
+      :mobile="mobile"
+      :theme="theme"
+      :show-task-names="show_task_names"
+      :auto-scroll="auto_scroll"
+      :mastery-icons="mastery_icons"
+      v-model:expanded="console_expanded"
+      v-model:active-tab="console_tab"
+      v-model:selected-room="console_selected_room"
+      v-model:noise-reduction="console_noise_reduction"
+    />
     <section
+      v-else
       ref="log_layout"
       class="log-pane"
       :class="{
@@ -2060,7 +2136,7 @@ async function db_delete(keys) {
         class="log-view-controls"
         role="group"
         aria-label="日志显示选项"
-        :inert="log_idle || null"
+        :inert="(!is_modern_log && log_idle) || null"
       >
         <div v-if="!mobile" class="view-toggle-island">
           <n-button
@@ -2089,6 +2165,17 @@ async function db_delete(keys) {
             </template>
           </n-button>
         </div>
+        <n-button
+          v-if="!mobile"
+          size="small"
+          class="mode-switch-btn"
+          :disabled="gui_display_disabled"
+          :title="is_modern_log ? '切换为原版运行日志' : '切换为新版控制台'"
+          aria-label="切换运行日志界面"
+          @click="toggle_running_log_mode"
+        >
+          {{ is_modern_log ? '原版' : '新版' }}
+        </n-button>
         <n-popover
           v-else
           v-model:show="show_view_controls"
@@ -2152,6 +2239,16 @@ async function db_delete(keys) {
                   <n-icon :component="(option.state.value && option.activeIcon) || option.icon" />
                 </span>
               </template>
+            </n-button>
+            <n-button
+              text
+              class="mobile-mode-switch"
+              :disabled="gui_display_disabled"
+              :title="is_modern_log ? '切换为原版运行日志' : '切换为新版控制台'"
+              aria-label="切换运行日志界面"
+              @click="toggle_running_log_mode"
+            >
+              {{ is_modern_log ? '原版' : '新版' }}
             </n-button>
           </div>
         </n-popover>
@@ -3612,8 +3709,97 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
 
 /* 加载中或启动画面还在时：日志区、按钮和显示选项都先隐去，确定布局且启动画面淡出后
    在最终位置淡入。 */
-.home-container--pending :is(.log-pane, .log-toolbar, .log-view-controls),
-.home-container--booting :is(.log-pane, .log-toolbar, .log-view-controls) {
+.home-container--modern .log-console-shell {
+  grid-row: 1;
+  min-height: 0;
+  height: 100%;
+}
+
+.home-container--modern:not(.home-container--console-open) .log-bg {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 92%) 0%,
+    rgb(0 0 0 / 100%) 10%,
+    rgb(0 0 0 / 100%) 82%,
+    rgb(0 0 0 / 68%) 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    rgb(0 0 0 / 92%) 0%,
+    rgb(0 0 0 / 100%) 10%,
+    rgb(0 0 0 / 100%) 82%,
+    rgb(0 0 0 / 68%) 100%
+  );
+}
+
+.home-container--modern .view-toggle-icon--slashed::after {
+  display: none;
+}
+
+.home-container--modern:not(.home-container--mobile) {
+  .execution-control :deep(.n-button),
+  .action-container :deep(.n-button:is(.add-task-action, .database-action)) {
+    min-height: 40px;
+    padding-inline: 16px;
+    font-size: 14px;
+    border-radius: 10px;
+  }
+
+  .view-toggle-island {
+    gap: 2px;
+    padding: 3px;
+  }
+
+  .view-toggle-island :deep(.view-toggle) {
+    min-width: 38px;
+    min-height: 38px;
+    border-radius: 999px;
+  }
+
+  .view-toggle-island :deep(.view-toggle[aria-pressed='true']) {
+    background: var(--mower-primary-block, var(--mower-primary, #8b2942));
+    color: var(--mower-primary-text, #fff);
+  }
+
+  .view-toggle-island :deep(.view-toggle[aria-pressed='false']) {
+    color: var(--mower-text-muted);
+  }
+}
+
+.mode-switch-btn {
+  border-radius: 999px;
+  padding-inline: 12px;
+  min-height: 34px;
+  font-size: 12.5px;
+  font-weight: 600;
+  border: var(--log-hairline) solid rgba(24, 25, 28, 0.12);
+  background: linear-gradient(145deg, var(--lg-surface-top), var(--lg-surface-bottom));
+  box-shadow: var(--mower-shadow-1);
+}
+
+.mobile-mode-switch {
+  min-width: 44px;
+  min-height: 44px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.home-container--modern.home-container--mobile {
+  padding-bottom: 4px;
+
+  .log-toolbar {
+    min-height: 44px;
+    padding-top: 2px;
+  }
+
+  .action-container {
+    padding-top: 4px;
+    margin-bottom: 0;
+  }
+}
+
+.home-container--pending :is(.log-pane, .log-console-shell, .log-toolbar, .log-view-controls),
+.home-container--booting :is(.log-pane, .log-console-shell, .log-toolbar, .log-view-controls) {
   opacity: 0;
   visibility: hidden;
 }

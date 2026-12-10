@@ -550,6 +550,19 @@ def _is_valid_running_log_layout(value: object) -> bool:
     return len(items) == len(modules) and set(items) == modules
 
 
+VALID_RUNNING_LOG_MODES = ("modern", "classic")
+DEFAULT_RUNNING_LOG_MODE = "modern"
+
+
+def load_running_log_mode() -> str:
+    value = read_gui_data(strict=True).get("running_log_mode")
+    return (
+        value
+        if isinstance(value, str) and value in VALID_RUNNING_LOG_MODES
+        else DEFAULT_RUNNING_LOG_MODE
+    )
+
+
 def load_running_log_layout() -> str:
     value = read_gui_data(strict=True).get("running_log_layout")
     return value if _is_valid_running_log_layout(value) else "right_rail"
@@ -623,6 +636,7 @@ def save_appearance(changes: dict) -> dict:
         "settings_navigation_order": (dict, None, "设置导航顺序无效"),
         "configuration_navigation_width": (object, None, "导航宽度无效"),
         "task_queue_display": (str, ("portraits", "names"), "任务列表显示方式无效"),
+        "running_log_mode": (str, VALID_RUNNING_LOG_MODES, "运行日志界面模式无效"),
         "running_log_layout": (str, None, "运行日志布局无效"),
         "base_report_mode": (str, ("standard", "stock"), "基建报表显示方式无效"),
         "halloween_mode": (str, ("auto", "on", "off"), "万圣节装饰显示方式无效"),

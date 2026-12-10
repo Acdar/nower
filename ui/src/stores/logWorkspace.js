@@ -25,6 +25,10 @@ export const useLogWorkspaceStore = defineStore('log-workspace', () => {
   const wideLayout = ref(false)
   const layout = ref({ screenshot_height: null, task_height: null, rail_width: null })
   const mobileScreenshotHeight = ref(null)
+  const consoleExpanded = ref(false)
+  const consoleTab = ref('timeline')
+  const consoleSelectedRoom = ref(null)
+  const consoleNoiseReduction = ref(true)
   const { running } = storeToRefs(useMowerStore())
 
   watch(
@@ -50,6 +54,10 @@ export const useLogWorkspaceStore = defineStore('log-workspace', () => {
     wideLayout,
     layout,
     mobileScreenshotHeight,
+    consoleExpanded,
+    consoleTab,
+    consoleSelectedRoom,
+    consoleNoiseReduction,
     restoreDailyStatus
   }
 })

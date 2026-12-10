@@ -76,6 +76,7 @@ def appearance():
         ),
         "configuration_navigation_width": gui.load_configuration_navigation_width(),
         "task_queue_display": gui.load_task_queue_display(),
+        "running_log_mode": gui.load_running_log_mode(),
         "running_log_layout": gui.load_running_log_layout(),
         "base_report_mode": gui.load_base_report_mode(),
         "halloween_mode": gui.load_halloween_mode(),

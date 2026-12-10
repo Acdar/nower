@@ -57,6 +57,7 @@ class GuiAppearanceTests(unittest.TestCase):
                 "settings_navigation_order": {"groups": [], "entries": []},
                 "configuration_navigation_width": None,
                 "task_queue_display": "portraits",
+                "running_log_mode": "modern",
                 "running_log_layout": "right_rail",
                 "base_report_mode": "standard",
                 "halloween_mode": "auto",
@@ -64,6 +65,7 @@ class GuiAppearanceTests(unittest.TestCase):
             },
         )
         self.assertEqual(gui.load_software_version_display(), "version")
+        self.assertEqual(gui.load_running_log_mode(), "modern")
         self.assertEqual(gui.load_running_log_layout(), "right_rail")
         self.assertEqual(gui.load_base_report_mode(), "standard")
         self.assertEqual(gui.load_halloween_mode(), "auto")
@@ -115,6 +117,7 @@ class GuiAppearanceTests(unittest.TestCase):
                         "settings_navigation_order": {"groups": [], "entries": []},
                         "configuration_navigation_width": None,
                         "task_queue_display": "portraits",
+                        "running_log_mode": "modern",
                         "running_log_layout": "right_rail",
                         "base_report_mode": "standard",
                         "halloween_mode": "auto",
@@ -143,6 +146,7 @@ class GuiAppearanceTests(unittest.TestCase):
                         "settings_navigation_order": {"groups": [], "entries": []},
                         "configuration_navigation_width": None,
                         "task_queue_display": "portraits",
+                        "running_log_mode": "modern",
                         "running_log_layout": "right_rail",
                         "base_report_mode": "standard",
                         "halloween_mode": "auto",
@@ -521,6 +525,47 @@ class GuiAppearanceTests(unittest.TestCase):
                 self.assertEqual(self.read().json["running_log_layout"], "right_rail")
                 self.assertEqual(self.path.read_bytes(), before)
 
+    def test_running_log_mode_round_trips_and_stays_independent_of_other_fields(self):
+        gui._update_gui_data(task_queue_display="names", window_mode="maximized")
+        original = gui.read_gui_data()
+        for value in ("classic", "modern"):
+            with self.subTest(value=value):
+                response = self.client.put(
+                    "/gui/appearance",
+                    json={"running_log_mode": value},
+                    headers=self.headers,
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json, {"running_log_mode": value})
+                self.assertEqual(self.read().json["running_log_mode"], value)
+                self.assertEqual(
+                    gui.read_gui_data(), {**original, "running_log_mode": value}
+                )
+
+    def test_invalid_running_log_mode_rejects_the_entire_appearance_update(self):
+        gui._update_gui_data(running_log_mode="classic", task_queue_display="names")
+        before = self.path.read_bytes()
+        for value in (None, True, 1, [], {}, "", "console", "MODERN", " classic "):
+            with self.subTest(value=value):
+                payload = {
+                    "task_queue_display": "portraits",
+                    "running_log_mode": value,
+                }
+                response = self.client.put(
+                    "/gui/appearance", json=payload, headers=self.headers
+                )
+                self.assertEqual(response.status_code, 400)
+                self.assertFalse(response.json["ok"])
+                self.assertEqual(self.path.read_bytes(), before)
+
+    def test_invalid_saved_running_log_mode_defaults_without_rewriting_the_file(self):
+        for value in (None, True, 1, [], {}, "console", "CLASSIC"):
+            with self.subTest(value=value):
+                gui._update_gui_data(running_log_mode=value)
+                before = self.path.read_bytes()
+                self.assertEqual(self.read().json["running_log_mode"], "modern")
+                self.assertEqual(self.path.read_bytes(), before)
+
     def test_base_report_mode_round_trips_and_stays_independent_of_other_fields(self):
         gui.save_appearance(
             {
@@ -732,6 +777,7 @@ class GuiAppearanceTests(unittest.TestCase):
                 "settings_navigation_order": {"groups": [], "entries": []},
                 "configuration_navigation_width": None,
                 "task_queue_display": "portraits",
+                "running_log_mode": "modern",
                 "running_log_layout": "right_rail",
                 "base_report_mode": "standard",
                 "halloween_mode": "auto",

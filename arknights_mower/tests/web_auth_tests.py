@@ -64,6 +64,7 @@ def protected_server(monkeypatch):
         (gui, "load_software_version_display"),
         (gui, "load_software_version_language"),
         (gui, "load_task_settings_layout"),
+        (gui, "load_running_log_mode"),
         (gui, "load_running_log_layout"),
         (gui, "save_appearance"),
     ):
@@ -576,6 +577,7 @@ def preflight_server(monkeypatch):
         (gui, "load_software_version_display"),
         (gui, "load_software_version_language"),
         (gui, "load_task_settings_layout"),
+        (gui, "load_running_log_mode"),
         (gui, "load_running_log_layout"),
         (gui, "save_appearance"),
     ):

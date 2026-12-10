@@ -129,6 +129,7 @@ describe('log page', () => {
 
   beforeEach(() => {
     setActivePinia(createPinia())
+    useGuiStore().runningLogMode = 'classic'
     vi.useFakeTimers()
     onBeforeUnmount.mockClear()
     onMounted.mockClear()
@@ -376,6 +377,7 @@ describe('log page', () => {
   async function mountWithStore({ hidden = false } = {}) {
     const { useMowerStore } = await vi.importActual('@/stores/mower')
     setActivePinia(createPinia())
+    useGuiStore().runningLogMode = 'classic'
     state.mower = useMowerStore()
     document.hidden = hidden
     const component = scope.run(() => LogPage.setup({}, { expose: vi.fn() }))
@@ -736,6 +738,43 @@ describe('log page', () => {
     const dailyStatusTemplate = parse(
       readFileSync(new URL('../components/LogDailyStatus.vue', import.meta.url), 'utf8')
     ).descriptor.template.content
+    app.component('LogConsoleView', {
+      props: [
+        'plan',
+        'operatorNames',
+        'logLines',
+        'taskList',
+        'planCondition',
+        'dailyItems',
+        'dailyGameDay',
+        'dailyLoading',
+        'showDailyTasks',
+        'logDate',
+        'scPreview',
+        'scBlob',
+        'running',
+        'waiting',
+        'maintenancePause',
+        'stopAfterRound',
+        'logIdle',
+        'mobile',
+        'theme',
+        'showTaskNames',
+        'autoScroll',
+        'masteryIcons',
+        'expanded',
+        'activeTab',
+        'selectedRoom',
+        'noiseReduction'
+      ],
+      emits: [
+        'update:expanded',
+        'update:activeTab',
+        'update:selectedRoom',
+        'update:noiseReduction'
+      ],
+      setup: (props) => () => h('section', { 'data-log-console-view': true, ...props })
+    })
     app.component('LogDailyStatus', {
       ...LogDailyStatus,
       ssrRender: undefined,
@@ -4474,5 +4513,63 @@ describe('log page', () => {
     state.mower.refs.running.value = false
     await nextTick()
     expect(titleToggle()).toBeUndefined()
+  })
+
+  it('defaults to modern console mode and switches cleanly back to classic mode via appearance endpoint', async () => {
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    gui.loaded = true
+    state.client.put.mockResolvedValueOnce({ data: { running_log_mode: 'classic' } })
+
+    const { all, find } = mountWorkspace()
+    expect(all().some((target) => target.props['data-log-console-view'])).toBe(true)
+    expect(all().some((target) => target.props.class?.split(' ').includes('log-pane'))).toBe(false)
+
+    const switcher = find((target) => target.props['aria-label'] === '切换运行日志界面')
+    expect(
+      all(switcher)
+        .map((node) => node.text)
+        .join('')
+        .trim()
+    ).toBe('原版')
+    expect(app._instance.setupState.bg_opacity).toBe(0.86)
+
+    app._instance.setupState.console_expanded = true
+    await nextTick()
+    expect(app._instance.setupState.bg_opacity).toBe(0.34)
+
+    switcher.props.onClick()
+    await nextTick()
+    await nextTick()
+    expect(state.client.put).toHaveBeenCalledWith(
+      expect.stringMatching(/\/gui\/appearance$/),
+      { running_log_mode: 'classic' },
+      { timeout: 5000 }
+    )
+    expect(gui.runningLogMode).toBe('classic')
+    expect(all().some((target) => target.props['data-log-console-view'])).toBe(false)
+    expect(all().some((target) => target.props.class?.split(' ').includes('log-pane'))).toBe(true)
+  })
+
+  it('enables live daily status polling in modern mode on both desktop and mobile', async () => {
+    vi.setSystemTime(new Date('2026-12-10T05:00:00Z'))
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    state.mobile.value = true
+    state.config.maa_recruit = true
+    state.mower.refs.running.value = true
+    state.client.get.mockImplementation(async (url) => ({
+      data: url.endsWith('/daily-status')
+        ? { game_day: '2026-12-10', source: 'live', records: { maa_recruit: 'done' } }
+        : {}
+    }))
+
+    const { find } = mountWorkspace()
+    onMounted.mock.lastCall[0]()
+    await vi.advanceTimersByTimeAsync(0)
+    await nextTick()
+    const consoleView = find((target) => target.props['data-log-console-view'])
+    expect(consoleView.props.dailyItems).toHaveLength(1)
+    onUnmounted.mock.lastCall[0]()
   })
 })
