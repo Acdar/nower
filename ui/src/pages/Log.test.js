@@ -150,6 +150,7 @@ describe('log page', () => {
         maintenance_pause: ref(null),
         status_label: ref('已停止'),
         plan_condition: ref([]),
+        room_operators: ref({}),
         log_lines: ref([]),
         task_list: ref([]),
         waiting: ref(false)
@@ -753,6 +754,7 @@ describe('log page', () => {
         'scPreview',
         'scBlob',
         'running',
+        'workerStatus',
         'waiting',
         'maintenancePause',
         'stopAfterRound',
@@ -762,6 +764,10 @@ describe('log page', () => {
         'showTaskNames',
         'autoScroll',
         'masteryIcons',
+        'concise',
+        'rightSideRoomOrder',
+        'roomOperators',
+        'cruiseQuiet',
         'expanded',
         'activeTab',
         'selectedRoom',
@@ -771,7 +777,8 @@ describe('log page', () => {
         'update:expanded',
         'update:activeTab',
         'update:selectedRoom',
-        'update:noiseReduction'
+        'update:noiseReduction',
+        'update:popoverOpen'
       ],
       setup: (props) => () => h('section', { 'data-log-console-view': true, ...props })
     })
@@ -4519,10 +4526,19 @@ describe('log page', () => {
     const gui = useGuiStore()
     gui.runningLogMode = 'modern'
     gui.loaded = true
+    state.config.right_side_room_order = ['recycle', 'contact', 'train']
+    state.mower.refs.status.value = 'working'
+    state.mower.refs.room_operators.value = { room_1_1: ['但书', '龙舌兰'] }
     state.client.put.mockResolvedValueOnce({ data: { running_log_mode: 'classic' } })
 
     const { all, find } = mountWorkspace()
-    expect(all().some((target) => target.props['data-log-console-view'])).toBe(true)
+    const consoleView = find((target) => target.props['data-log-console-view'])
+    expect(consoleView).toBeTruthy()
+    expect(consoleView.props.concise).toBe(false)
+    expect(consoleView.props.workerStatus).toBe('working')
+    expect(consoleView.props.rightSideRoomOrder).toEqual(['recycle', 'contact', 'train'])
+    expect(consoleView.props.roomOperators).toEqual({ room_1_1: ['但书', '龙舌兰'] })
+    expect(app._instance.setupState.bg_origin).toBe('50% 67.2%')
     expect(all().some((target) => target.props.class?.split(' ').includes('log-pane'))).toBe(false)
 
     const switcher = find((target) => target.props['aria-label'] === '切换运行日志界面')
@@ -4547,6 +4563,7 @@ describe('log page', () => {
       { timeout: 5000 }
     )
     expect(gui.runningLogMode).toBe('classic')
+    expect(app._instance.setupState.bg_origin).toBe('9% 67.2%')
     expect(all().some((target) => target.props['data-log-console-view'])).toBe(false)
     expect(all().some((target) => target.props.class?.split(' ').includes('log-pane'))).toBe(true)
   })
@@ -4570,6 +4587,80 @@ describe('log page', () => {
     await nextTick()
     const consoleView = find((target) => target.props['data-log-console-view'])
     expect(consoleView.props.dailyItems).toHaveLength(1)
+    expect(app._instance.setupState.bg_origin).toBe('50% 67.2%')
     onUnmounted.mock.lastCall[0]()
+  })
+
+  it('applies idle layout in modern mode when stopped with empty history, collapses console, and leaves idle on start', async () => {
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    Object.assign(state.mower.refs, {
+      status_ready: ref(true),
+      log_history_ready: ref(true),
+      running: ref(false)
+    })
+
+    const { all, find } = mountWorkspace()
+    const container = () =>
+      find((target) => String(target.props.class ?? '').includes('home-container'))
+    const classes = () => String(container().props.class ?? '').split(' ')
+
+    expect(classes()).toContain('home-container--modern')
+    expect(classes()).toContain('home-container--idle')
+    expect(find((target) => target.props['data-log-console-view']).props.logIdle).toBe(true)
+
+    app._instance.setupState.console_expanded = true
+    await nextTick()
+    expect(app._instance.setupState.console_expanded).toBe(false)
+
+    state.mower.refs.running.value = true
+    await nextTick()
+    expect(classes()).not.toContain('home-container--idle')
+    expect(all().some((target) => target.props['data-log-console-view'])).toBe(true)
+  })
+
+  it('auto-hides cruise controls after pointer idle and wakes immediately on pointer activity', async () => {
+    const windowTarget = new EventTarget()
+    windowTarget.addEventListener = vi.fn(windowTarget.addEventListener.bind(windowTarget))
+    windowTarget.removeEventListener = vi.fn(windowTarget.removeEventListener.bind(windowTarget))
+    vi.stubGlobal('window', windowTarget)
+
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    Object.assign(state.mower.refs, {
+      status_ready: ref(true),
+      log_history_ready: ref(true),
+      running: ref(true)
+    })
+
+    const { find } = mountWorkspace()
+    onMounted.mock.lastCall[0]()
+    const container = () =>
+      find((target) => String(target.props.class ?? '').includes('home-container'))
+    const classes = () => String(container().props.class ?? '').split(' ')
+
+    expect(classes()).not.toContain('home-container--cruise-quiet')
+    await vi.advanceTimersByTimeAsync(4000)
+    await nextTick()
+    expect(classes()).toContain('home-container--cruise-quiet')
+    expect(find((target) => target.props['data-log-console-view']).props.cruiseQuiet).toBe(true)
+
+    const move = new Event('pointermove')
+    move.clientX = 120
+    move.clientY = 240
+    windowTarget.dispatchEvent(move)
+    await nextTick()
+    expect(classes()).not.toContain('home-container--cruise-quiet')
+
+    await vi.advanceTimersByTimeAsync(4000)
+    await nextTick()
+    expect(classes()).toContain('home-container--cruise-quiet')
+
+    app._instance.setupState.console_expanded = true
+    await nextTick()
+    expect(classes()).not.toContain('home-container--cruise-quiet')
+
+    onUnmounted.mock.lastCall[0]()
+    expect(windowTarget.removeEventListener).toHaveBeenCalled()
   })
 })

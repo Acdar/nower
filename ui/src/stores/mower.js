@@ -78,6 +78,7 @@ export const useMowerStore = defineStore('mower', () => {
   const updates_enabled = ref(null)
   const deployment = ref(null)
   const plan_condition = ref([])
+  const room_operators = ref({})
   const waiting = ref(false)
   // 运行日志页分别等待首次运行状态和本次日志连接的历史记录。
   const status_ready = ref(false)
@@ -264,6 +265,13 @@ export const useMowerStore = defineStore('mower', () => {
             ? response.data.ai_assistant_enabled
             : null
         plan_condition.value = response.data['plan_condition']
+        room_operators.value =
+          running.value &&
+          response.data.room_operators &&
+          typeof response.data.room_operators === 'object' &&
+          !Array.isArray(response.data.room_operators)
+            ? response.data.room_operators
+            : {}
         status_ready.value = true
       })
       .finally(() => {
@@ -382,6 +390,7 @@ export const useMowerStore = defineStore('mower', () => {
     updates_enabled,
     deployment,
     plan_condition,
+    room_operators,
     waiting,
     status_ready,
     log_history_ready,

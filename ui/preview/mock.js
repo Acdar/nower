@@ -1303,7 +1303,8 @@ export function createPreviewAdapter(data, requests = []) {
           desktop_startup_handled: true,
           ai_assistant_enabled: false,
           updates_enabled: true,
-          plan_condition: []
+          plan_condition: [],
+          room_operators: {}
         }
       },
       // 游戏日按 UTC+4 计算，即北京时间凌晨 4 点开始新的一天；示例覆盖三种记录状态。

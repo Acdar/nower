@@ -26,8 +26,11 @@ import {
   buildConsoleFutureTasks,
   buildConsoleLogEntries,
   facilityTone,
+  findLatestNotableLog,
+  formatGameServerClock,
   nextScheduledSummary,
-  roomShortCode
+  roomShortCode,
+  scanConsoleWarnings
 } from '@/utils/logConsole'
 import { publicAsset } from '@/utils/publicAsset'
 import { queueTaskRoom, queueTaskRows } from '@/utils/taskPresentation'
@@ -46,6 +49,7 @@ const props = defineProps({
   scPreview: Boolean,
   scBlob: { type: String, default: '' },
   running: Boolean,
+  workerStatus: { type: String, default: '' },
   waiting: Boolean,
   maintenancePause: { type: Object, default: null },
   stopAfterRound: Boolean,
@@ -55,6 +59,10 @@ const props = defineProps({
   showTaskNames: Boolean,
   autoScroll: Boolean,
   masteryIcons: { type: Array, default: () => [] },
+  concise: Boolean,
+  rightSideRoomOrder: { type: Array, default: () => ['contact', 'train', 'recycle'] },
+  roomOperators: { type: Object, default: () => ({}) },
+  cruiseQuiet: Boolean,
   expanded: Boolean,
   activeTab: { type: String, default: 'timeline' },
   selectedRoom: { type: String, default: null },
@@ -65,11 +73,13 @@ const emit = defineEmits([
   'update:expanded',
   'update:activeTab',
   'update:selectedRoom',
-  'update:noiseReduction'
+  'update:noiseReduction',
+  'update:popoverOpen'
 ])
 
 const nowMs = ref(Date.now())
 let ticker = null
+let scrollRafId = null
 
 onMounted(() => {
   ticker = setInterval(() => {
@@ -82,13 +92,45 @@ onUnmounted(() => {
     clearInterval(ticker)
     ticker = null
   }
+  if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(scrollRafId)
+    scrollRafId = null
+  }
 })
 
 const searchQuery = ref('')
 const filterMode = ref('all')
 const expandedFoldKeys = ref(new Set())
+const expandedDetailKeys = ref(new Set())
+const toggledForecastKeys = ref(new Set())
+const toggledTaskKeys = ref(new Set())
 const timelineScrollEl = ref(null)
+const nowDividerEl = ref(null)
+const dailyPopoverOpen = ref(false)
+const subplanPopoverOpen = ref(false)
 const hasScreenshot = computed(() => props.scPreview && Boolean(props.scBlob))
+
+watch(
+  () => dailyPopoverOpen.value || subplanPopoverOpen.value,
+  (open) => {
+    emit('update:popoverOpen', open)
+  }
+)
+
+watch(
+  () => props.expanded,
+  (open) => {
+    if (open) {
+      dailyPopoverOpen.value = false
+      subplanPopoverOpen.value = false
+    }
+  }
+)
+const isWorking = computed(
+  () => props.running && !props.maintenancePause && props.workerStatus === 'working'
+)
+const serverClock = computed(() => formatGameServerClock(nowMs.value))
+const baseMapClockMs = computed(() => Math.floor(nowMs.value / 15000) * 15000)
 
 function toggleExpanded(nextValue) {
   emit('update:expanded', typeof nextValue === 'boolean' ? nextValue : !props.expanded)
@@ -111,48 +153,70 @@ function toggleNoiseReduction() {
   emit('update:noiseReduction', !props.noiseReduction)
 }
 
-function toggleFoldedGroup(key) {
-  const next = new Set(expandedFoldKeys.value)
+function toggleSetKey(targetRef, key) {
+  const next = new Set(targetRef.value)
   if (next.has(key)) next.delete(key)
   else next.add(key)
-  expandedFoldKeys.value = next
+  targetRef.value = next
+}
+
+function toggleFoldedGroup(key) {
+  toggleSetKey(expandedFoldKeys, key)
+}
+
+function toggleDetailGroup(key) {
+  if (key) toggleSetKey(expandedDetailKeys, key)
+}
+
+function isForecastExpanded(key) {
+  return props.concise ? toggledForecastKeys.value.has(key) : !toggledForecastKeys.value.has(key)
+}
+
+function toggleForecastGroup(key) {
+  toggleSetKey(toggledForecastKeys, key)
+}
+
+function isTaskRoomsExpanded(key) {
+  return props.concise ? toggledTaskKeys.value.has(key) : !toggledTaskKeys.value.has(key)
+}
+
+function toggleTaskRooms(key) {
+  toggleSetKey(toggledTaskKeys, key)
 }
 
 const structuredTaskRows = computed(() =>
   queueTaskRows(props.taskList, props.operatorNames, props.plan, false)
 )
 
-const baseRooms = computed(() =>
-  buildBaseMapRooms({
+const warningSummary = computed(() => scanConsoleWarnings(props.logLines))
+const warningCount = computed(() => warningSummary.value.count)
+const latestWarning = computed(() => warningSummary.value.latest)
+
+const baseRooms = computed(() => {
+  if (!props.expanded) return {}
+  return buildBaseMapRooms({
     plan: props.plan,
-    logLines: props.logLines,
+    roomOperators: props.roomOperators,
+    warningsByRoom: warningSummary.value.byRoom,
     taskRows: structuredTaskRows.value,
-    nowMs: nowMs.value
+    nowMs: baseMapClockMs.value
   })
-)
+})
 
-const warningEntries = computed(() =>
-  buildConsoleLogEntries(props.logLines, {
-    operatorNames: props.operatorNames,
-    facilityPlan: props.plan,
-    noiseReduction: false,
-    filterMode: 'warn'
-  })
-)
-
-const warningCount = computed(() => warningEntries.value.length)
-const latestWarning = computed(() => warningEntries.value.at(-1) ?? null)
-
-const consoleLogEntries = computed(() =>
-  buildConsoleLogEntries(props.logLines, {
+const consoleLogEntries = computed(() => {
+  if (!props.expanded) return []
+  return buildConsoleLogEntries(props.logLines, {
     operatorNames: props.operatorNames,
     facilityPlan: props.plan,
     noiseReduction: props.noiseReduction,
+    concise: props.concise,
+    running: props.running,
+    expandedDetailKeys: expandedDetailKeys.value,
     filterMode: filterMode.value,
     selectedRoom: props.selectedRoom,
     searchQuery: searchQuery.value
   })
-)
+})
 
 const futureTasks = computed(() =>
   buildConsoleFutureTasks(structuredTaskRows.value, {
@@ -168,13 +232,24 @@ const nextTaskSummary = computed(() =>
 )
 
 const latestNotableLog = computed(() => {
+  if (!props.expanded) return findLatestNotableLog(props.logLines)
   const reversed = [...consoleLogEntries.value].reverse()
-  return reversed.find((entry) => entry.kind === 'log' && !entry.fastCalc) ?? reversed[0] ?? null
+  return (
+    reversed.find((entry) => entry.kind === 'log' && !entry.fastCalc && !entry.scene) ??
+    reversed.find((entry) => entry.kind !== 'group') ??
+    null
+  )
 })
+
+function dailyItemState(item) {
+  if (item?.state === 'done' || item?.done || item?.status === 'done') return 'done'
+  if (item?.state === 'attempted' || item?.status === 'attempted') return 'attempted'
+  return 'pending'
+}
 
 const dailyStats = computed(() => {
   const total = props.dailyItems.length
-  const done = props.dailyItems.filter((item) => item?.done || item?.status === 'done').length
+  const done = props.dailyItems.filter((item) => dailyItemState(item) === 'done').length
   return { total, done }
 })
 
@@ -193,13 +268,6 @@ const selectedRoomLabel = computed(() =>
   props.selectedRoom ? formatFacilityLabel(props.selectedRoom, props.plan) : ''
 )
 
-const ringRadius = 21
-const ringCircumference = 2 * Math.PI * ringRadius
-const ringDashOffset = computed(() => {
-  const progress = nextTaskSummary.value?.progress ?? 0
-  return ringCircumference * (1 - progress)
-})
-
 function inspectWarning() {
   if (latestWarning.value?.primaryRoomId) {
     emit('update:selectedRoom', latestWarning.value.primaryRoomId)
@@ -212,17 +280,50 @@ function inspectWarning() {
   emit('update:expanded', true)
 }
 
+function applyAutoScroll() {
+  if (!props.autoScroll || !props.expanded) return
+  if (props.mobile && props.activeTab !== 'timeline') return
+  const el = timelineScrollEl.value
+  if (!el) return
+  if (futureTasks.value.length === 0) {
+    el.scrollTop = el.scrollHeight
+    return
+  }
+  const nowDivider = nowDividerEl.value ?? el.querySelector('.timeline-now-divider')
+  if (nowDivider) {
+    if (Number.isFinite(nowDivider.offsetTop) && el.clientHeight > 0) {
+      el.scrollTop = Math.max(0, nowDivider.offsetTop - Math.round(el.clientHeight * 0.72))
+    } else if (nowDivider.scrollIntoView) {
+      nowDivider.scrollIntoView({ block: 'end' })
+    }
+  }
+}
+
+function scheduleAutoScroll() {
+  if (typeof requestAnimationFrame !== 'function') {
+    applyAutoScroll()
+    return
+  }
+  if (scrollRafId !== null) cancelAnimationFrame(scrollRafId)
+  scrollRafId = requestAnimationFrame(() => {
+    scrollRafId = null
+    applyAutoScroll()
+  })
+}
+
 watch(
-  () => [props.autoScroll, consoleLogEntries.value.length, props.expanded, props.activeTab],
-  ([follow, , open, tab]) => {
+  () => [
+    props.autoScroll,
+    props.expanded,
+    props.activeTab,
+    consoleLogEntries.value.length,
+    consoleLogEntries.value.at(-1)?.repeatCount ?? 0,
+    consoleLogEntries.value.at(-1)?.count ?? 0
+  ],
+  ([follow, open, tab]) => {
     if (!follow || !open) return
     if (props.mobile && tab !== 'timeline') return
-    const el = timelineScrollEl.value
-    if (!el) return
-    const nowDivider = el.querySelector('.timeline-now-divider')
-    if (nowDivider?.scrollIntoView) {
-      nowDivider.scrollIntoView({ block: 'center', behavior: 'smooth' })
-    }
+    scheduleAutoScroll()
   },
   { flush: 'post' }
 )
@@ -237,588 +338,908 @@ watch(
     }"
     aria-label="新版基建运行控制台"
   >
-    <!-- 状态 1：巡航 HUD（默认只占极小空间，让立绘充分呈现） -->
-    <div v-if="!expanded" class="cruise-layer">
-      <div class="cruise-top-right">
-        <button
-          v-if="warningCount > 0"
-          type="button"
-          class="cruise-pill cruise-pill--warn"
-          :title="latestWarning?.rawText || '点击查看告警详情'"
-          @click="inspectWarning"
-        >
-          <span class="cruise-pill-dot cruise-pill-dot--warn" />
-          <n-icon :size="14"><WarningIcon /></n-icon>
-          <span>{{ warningCount }} 告警</span>
-          <span v-if="latestWarning?.primaryRoomId" class="cruise-pill-room">
-            {{ roomShortCode(latestWarning.primaryRoomId) }}
-          </span>
-        </button>
-
-        <n-popover
-          v-if="showDailyTasks && dailyStats.total > 0"
-          trigger="click"
-          placement="bottom-end"
-          :show-arrow="false"
-        >
-          <template #trigger>
-            <button type="button" class="cruise-pill" @click.stop>
-              <span class="daily-dots" aria-hidden="true">
-                <i
-                  v-for="(item, idx) in dailyItems.slice(0, 6)"
-                  :key="idx"
-                  class="daily-dot"
-                  :class="{ 'daily-dot--done': item.done || item.status === 'done' }"
-                />
-              </span>
-              <span>今日 {{ dailyStats.done }}/{{ dailyStats.total }}</span>
-            </button>
-          </template>
-          <div class="cruise-popover-body">
-            <LogDailyStatus
-              :items="dailyItems"
-              :game-day="dailyGameDay"
-              :log-date="logDate"
-              :loading="dailyLoading"
-              standalone
-            />
-          </div>
-        </n-popover>
-
-        <n-popover
-          v-if="planCondition.length > 0"
-          trigger="click"
-          placement="bottom-end"
-          :show-arrow="false"
-        >
-          <template #trigger>
-            <button type="button" class="cruise-pill" @click.stop>
-              <span>副表 ×{{ planCondition.length }}</span>
-            </button>
-          </template>
-          <div class="cruise-popover-body">
-            <div class="subplan-popover-title">当前激活的副表</div>
-            <div class="subplan-chips">
-              <span v-for="(cond, idx) in planCondition" :key="idx" class="subplan-chip">
-                {{ cond }}
-              </span>
-            </div>
-          </div>
-        </n-popover>
-
-        <button
-          v-if="logIdle"
-          type="button"
-          class="cruise-pill cruise-pill--primary"
-          @click="toggleExpanded(true)"
-        >
-          <span>基建控制台</span>
-          <n-icon :size="14"><ChevronForwardIcon /></n-icon>
-        </button>
-      </div>
-
-      <!-- 左下角战术巡航 HUD（仅在有运行态、日志或任务时出现；空闲态留给立绘） -->
-      <div v-if="!logIdle" class="cruise-hud" :class="{ 'cruise-hud--mobile': mobile }">
-        <div class="cruise-ring-wrap" aria-hidden="true">
-          <svg class="cruise-ring-svg" viewBox="0 0 52 52">
-            <circle class="cruise-ring-track" cx="26" cy="26" :r="ringRadius" />
-            <circle
-              class="cruise-ring-progress"
-              cx="26"
-              cy="26"
-              :r="ringRadius"
-              :stroke-dasharray="ringCircumference"
-              :stroke-dashoffset="ringDashOffset"
-            />
-          </svg>
-          <span class="cruise-ring-text">
-            {{ nextTaskSummary ? nextTaskSummary.clockText : running ? 'RUN' : 'IDLE' }}
-          </span>
-        </div>
-
-        <div class="cruise-hud-main">
-          <div class="cruise-hud-top">
-            <span class="cruise-hud-label">
-              {{
-                nextTaskSummary
-                  ? '下一排班'
-                  : running
-                    ? maintenancePause
-                      ? '计划暂停中'
-                      : '调度巡航中'
-                    : '已就绪'
-              }}
-            </span>
-            <span
-              v-if="nextTaskSummary?.roomLabel"
-              class="room-badge"
-              :class="`room-badge--${nextTaskSummary.primaryRoomTone}`"
-            >
-              {{ nextTaskSummary.roomLabel }}
-            </span>
-            <span v-else-if="stopAfterRound" class="cruise-flag">本轮结束后停止</span>
-          </div>
-
-          <div class="cruise-hud-task">
-            <template v-if="nextTaskSummary">
-              <span class="cruise-task-clock">{{ nextTaskSummary.clock }}</span>
-              <span class="cruise-task-title">
-                {{
-                  nextTaskSummary.row.heading?.map((t) => t.name ?? t.text ?? '').join('') ||
-                  '排班任务'
-                }}
-              </span>
-              <span v-if="nextTaskSummary.operators.length" class="cruise-hud-avatars">
-                <LogOperator
-                  v-for="name in nextTaskSummary.operators"
-                  :key="name"
-                  :name="name"
-                  :size="mobile ? 18 : 20"
-                />
-              </span>
-            </template>
-            <template v-else-if="latestNotableLog">
-              <span class="cruise-task-title">{{ latestNotableLog.rawText }}</span>
-            </template>
-            <template v-else>
-              <span class="cruise-task-title">等待下一次调度触发</span>
-            </template>
-          </div>
-
-          <div v-if="!mobile && latestNotableLog" class="cruise-hud-recent">
-            <n-icon :size="13"><TimeIcon /></n-icon>
-            <span class="recent-clock">{{ latestNotableLog.clock }}</span>
-            <span class="recent-text">
-              {{
-                latestNotableLog.kind === 'folded-calc'
-                  ? `已折叠 ${latestNotableLog.count} 条快速心情推算`
-                  : latestNotableLog.rawText
-              }}
-            </span>
-          </div>
-        </div>
-
-        <button type="button" class="cruise-expand-btn" @click="toggleExpanded(true)">
-          <span>{{ mobile ? '控制台' : '展开基建控制台' }}</span>
-          <n-icon :size="15"><ChevronForwardIcon /></n-icon>
-        </button>
-      </div>
-    </div>
-
-    <!-- 状态 2：基建控制台（桌面端左右双栏不滚外页 / 移动端原生三页签） -->
-    <div v-else class="console-panel">
-      <header class="console-topbar">
-        <div class="console-topbar-left">
+    <!-- 状态 1：锁屏式巡航 HUD（默认只占极小空间，让立绘充分呈现） -->
+    <Transition name="console-morph">
+      <div v-if="!expanded" class="cruise-layer" :class="{ 'cruise-layer--quiet': cruiseQuiet }">
+        <div v-if="!logIdle" class="cruise-top-right">
           <button
+            v-if="warningCount > 0"
             type="button"
-            class="console-back-btn"
-            aria-label="收起回巡航 HUD"
-            @click="toggleExpanded(false)"
+            class="cruise-pill cruise-pill--warn"
+            :title="latestWarning?.rawText || '点击查看告警详情'"
+            @click="inspectWarning"
           >
-            <n-icon :size="15"><ArrowBackIcon /></n-icon>
-            <span>{{ mobile ? '巡航' : '巡航 HUD' }}</span>
+            <span class="cruise-pill-dot cruise-pill-dot--warn" />
+            <n-icon :size="14"><WarningIcon /></n-icon>
+            <span>{{ warningCount }} 告警</span>
+            <span v-if="latestWarning?.primaryRoomId" class="cruise-pill-room">
+              {{ roomShortCode(latestWarning.primaryRoomId) }}
+            </span>
           </button>
 
-          <div v-if="mobile" class="mobile-tab-bar" role="tablist" aria-label="控制台分区">
-            <button
-              type="button"
-              role="tab"
-              class="mobile-tab"
-              :class="{ 'mobile-tab--active': activeTab === 'timeline' }"
-              :aria-selected="activeTab === 'timeline'"
-              @click="setActiveTab('timeline')"
-            >
-              时间轴
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="mobile-tab"
-              :class="{ 'mobile-tab--active': activeTab === 'map' }"
-              :aria-selected="activeTab === 'map'"
-              @click="setActiveTab('map')"
-            >
-              基建图
-            </button>
-            <button
-              type="button"
-              role="tab"
-              class="mobile-tab"
-              :class="{ 'mobile-tab--active': activeTab === 'media' }"
-              :aria-selected="activeTab === 'media'"
-              @click="setActiveTab('media')"
-            >
-              画面与副表
-            </button>
-          </div>
-          <span v-else class="console-heading">基建控制台</span>
-        </div>
-
-        <div class="console-topbar-right">
-          <button
-            v-if="selectedRoom"
-            type="button"
-            class="active-room-filter"
-            :class="`active-room-filter--${facilityTone(selectedRoom, plan)}`"
-            title="点击清除房间筛选"
-            @click="clearRoomFilter"
+          <n-popover
+            v-if="showDailyTasks && dailyStats.total > 0"
+            v-model:show="dailyPopoverOpen"
+            trigger="click"
+            placement="bottom-end"
+            :show-arrow="false"
           >
-            <span>仅看 {{ selectedRoomLabel }}</span>
-            <n-icon :size="13"><CloseIcon /></n-icon>
-          </button>
-        </div>
-      </header>
-
-      <div class="console-body">
-        <!-- 左栏（桌面常驻；移动端按页签分布） -->
-        <div v-show="!mobile || activeTab === 'map' || activeTab === 'media'" class="console-left">
-          <LogBaseMap
-            v-show="!mobile || activeTab === 'map'"
-            :rooms="baseRooms"
-            :selected-room="selectedRoom"
-            :compact="mobile"
-            @select-room="selectRoom"
-          />
-
-          <section
-            v-if="planCondition.length > 0"
-            v-show="!mobile || activeTab === 'media'"
-            class="console-card subplan-card"
-            aria-label="当前激活的副表"
-          >
-            <div class="console-card-header">
-              <span>当前激活的副表</span>
-              <span class="console-card-count">{{ planCondition.length }}</span>
-            </div>
-            <div class="subplan-chips">
-              <span v-for="(cond, idx) in planCondition" :key="idx" class="subplan-chip">
-                {{ cond }}
-              </span>
-            </div>
-          </section>
-
-          <section
-            v-if="hasScreenshot"
-            v-show="!mobile || activeTab === 'media'"
-            class="console-card screenshot-card"
-            aria-label="实时游戏画面"
-          >
-            <div class="console-card-header">
-              <span class="live-badge"><i />LIVE 画面</span>
-            </div>
-            <div class="screenshot-frame">
-              <ScreenshotPreviewImage :src="scBlob" />
-            </div>
-          </section>
-
-          <section
-            v-if="mobile && showDailyTasks && dailyItems.length > 0"
-            v-show="activeTab === 'media'"
-            class="console-card"
-            aria-label="今日任务"
-          >
-            <LogDailyStatus
-              :items="dailyItems"
-              :game-day="dailyGameDay"
-              :log-date="logDate"
-              :loading="dailyLoading"
-              standalone
-            />
-          </section>
-        </div>
-
-        <!-- 右栏：统一「过去 ← NOW → 未来」时间轴 -->
-        <div v-show="!mobile || activeTab === 'timeline'" class="console-right">
-          <div v-if="mobile && mobileQuickRooms.length > 0" class="mobile-room-chips">
-            <button
-              type="button"
-              class="room-quick-chip"
-              :class="{ 'room-quick-chip--active': !selectedRoom }"
-              @click="clearRoomFilter"
-            >
-              全部
-            </button>
-            <button
-              v-for="room in mobileQuickRooms"
-              :key="room.id"
-              type="button"
-              class="room-quick-chip"
-              :class="[
-                `room-quick-chip--${room.tone}`,
-                {
-                  'room-quick-chip--active': selectedRoom === room.id,
-                  'room-quick-chip--warn': room.warningCount > 0
-                }
-              ]"
-              @click="selectRoom(selectedRoom === room.id ? null : room.id)"
-            >
-              <span>{{ room.code }}</span>
-              <span v-if="room.warningCount > 0" class="chip-warn-dot" />
-            </button>
-          </div>
-
-          <div class="timeline-controls">
-            <label class="timeline-search">
-              <n-icon :size="14" class="timeline-search-icon"><SearchIcon /></n-icon>
-              <input
-                v-model="searchQuery"
-                type="search"
-                class="timeline-search-input"
-                placeholder="筛选房间、干员或日志..."
-                aria-label="筛选日志或排班任务"
+            <template #trigger>
+              <button type="button" class="cruise-pill" @click.stop>
+                <span class="daily-dots" aria-hidden="true">
+                  <i
+                    v-for="(item, idx) in dailyItems.slice(0, 6)"
+                    :key="idx"
+                    class="daily-dot"
+                    :class="`daily-dot--${dailyItemState(item)}`"
+                  />
+                </span>
+                <span>今日 {{ dailyStats.done }}/{{ dailyStats.total }}</span>
+              </button>
+            </template>
+            <div class="cruise-popover-body">
+              <LogDailyStatus
+                :items="dailyItems"
+                :game-day="dailyGameDay"
+                :log-date="logDate"
+                :loading="dailyLoading"
+                standalone
               />
-            </label>
+            </div>
+          </n-popover>
 
-            <div class="timeline-filter-group" role="group" aria-label="日志级别过滤">
+          <n-popover
+            v-if="planCondition.length > 0"
+            v-model:show="subplanPopoverOpen"
+            trigger="click"
+            placement="bottom-end"
+            :show-arrow="false"
+          >
+            <template #trigger>
+              <button type="button" class="cruise-pill" @click.stop>
+                <span>副表 ×{{ planCondition.length }}</span>
+              </button>
+            </template>
+            <div class="cruise-popover-body">
+              <div class="subplan-popover-title">当前激活的副表</div>
+              <div class="subplan-chips">
+                <span v-for="(cond, idx) in planCondition" :key="idx" class="subplan-chip">
+                  {{ cond }}
+                </span>
+              </div>
+            </div>
+          </n-popover>
+        </div>
+
+        <div v-if="logIdle" class="cruise-lockscreen cruise-lockscreen--idle">
+          <div class="cruise-server-eyebrow">
+            <span>{{ serverClock.zoneLabel }}</span>
+            <span aria-hidden="true">·</span>
+            <span>{{ serverClock.dateLabel }}</span>
+          </div>
+          <div class="cruise-server-clock" aria-label="游戏服务器时间">
+            <span class="cruise-server-hm">{{ serverClock.time }}</span>
+            <span class="cruise-server-seconds">:{{ serverClock.seconds }}</span>
+          </div>
+          <div v-if="!running" class="cruise-standby-pill">
+            {{ waiting ? '正在启动 Mower…' : 'Mower 未开启' }}
+          </div>
+        </div>
+
+        <!-- 左下角：服务器时间与战术巡航 HUD（启动或有内容后收拢至左下角，中央完整留给立绘） -->
+        <div v-else class="cruise-bottom-stack">
+          <div class="cruise-lockscreen cruise-lockscreen--docked">
+            <div class="cruise-server-eyebrow">
+              <span>{{ serverClock.zoneLabel }}</span>
+              <span aria-hidden="true">·</span>
+              <span>{{ serverClock.dateLabel }}</span>
+            </div>
+            <div class="cruise-server-clock" aria-label="游戏服务器时间">
+              <span class="cruise-server-hm">{{ serverClock.time }}</span>
+              <span class="cruise-server-seconds">:{{ serverClock.seconds }}</span>
+            </div>
+          </div>
+
+          <div class="cruise-hud" :class="{ 'cruise-hud--mobile': mobile }">
+            <div class="cruise-countdown-block">
+              <div
+                class="cruise-countdown-value cruise-ring-text"
+                :class="{ 'cruise-countdown-value--working': isWorking }"
+              >
+                {{
+                  isWorking
+                    ? '工作中'
+                    : nextTaskSummary
+                      ? nextTaskSummary.clockText
+                      : running
+                        ? maintenancePause
+                          ? '已暂停'
+                          : 'RUN'
+                        : 'IDLE'
+                }}
+              </div>
+              <div class="cruise-countdown-track" aria-hidden="true">
+                <div
+                  class="cruise-countdown-fill"
+                  :class="{ 'cruise-countdown-fill--working': isWorking }"
+                  :style="{
+                    width: isWorking
+                      ? '100%'
+                      : `${Math.round((nextTaskSummary?.progress ?? 0) * 100)}%`
+                  }"
+                />
+              </div>
+            </div>
+
+            <div class="cruise-hud-main">
+              <div class="cruise-hud-top">
+                <span class="cruise-hud-label">
+                  {{
+                    isWorking
+                      ? nextTaskSummary
+                        ? '工作中 · 下一排班'
+                        : '正在执行调度'
+                      : nextTaskSummary
+                        ? '下一排班'
+                        : running
+                          ? maintenancePause
+                            ? '计划暂停中'
+                            : '调度巡航中'
+                          : 'Mower 未开启'
+                  }}
+                </span>
+                <span
+                  v-if="nextTaskSummary?.roomLabel"
+                  class="room-badge"
+                  :class="`room-badge--${nextTaskSummary.primaryRoomTone}`"
+                >
+                  {{ nextTaskSummary.roomLabel }}
+                </span>
+                <span v-else-if="stopAfterRound" class="cruise-flag">本轮结束后停止</span>
+              </div>
+
+              <div class="cruise-hud-task">
+                <template v-if="nextTaskSummary">
+                  <span class="cruise-task-clock">
+                    <span v-if="nextTaskSummary.dayOffset > 0" class="cruise-day-tag">
+                      {{ nextTaskSummary.dayOffset }}d
+                    </span>
+                    {{ nextTaskSummary.clock }}
+                  </span>
+                  <span class="cruise-task-title">
+                    {{
+                      nextTaskSummary.row.heading?.map((t) => t.name ?? t.text ?? '').join('') ||
+                      '排班任务'
+                    }}
+                  </span>
+                  <span v-if="nextTaskSummary.operators.length" class="cruise-hud-avatars">
+                    <LogOperator
+                      v-for="name in nextTaskSummary.operators"
+                      :key="name"
+                      :name="name"
+                      :size="mobile ? 18 : 20"
+                    />
+                  </span>
+                </template>
+                <template v-else-if="latestNotableLog">
+                  <span class="cruise-task-title">{{ latestNotableLog.rawText }}</span>
+                </template>
+                <template v-else>
+                  <span class="cruise-task-title">等待下一次调度触发</span>
+                </template>
+              </div>
+
+              <div v-if="!mobile && latestNotableLog" class="cruise-hud-recent">
+                <n-icon :size="13"><TimeIcon /></n-icon>
+                <span class="recent-clock">{{ latestNotableLog.clock }}</span>
+                <span class="recent-text">
+                  {{
+                    latestNotableLog.kind === 'folded-calc'
+                      ? `已折叠 ${latestNotableLog.count} 条快速心情推算`
+                      : latestNotableLog.kind === 'folded-scene'
+                        ? `界面跳转 ×${latestNotableLog.count} · ${latestNotableLog.lastComment}`
+                        : latestNotableLog.rawText
+                  }}
+                </span>
+              </div>
+            </div>
+
+            <button type="button" class="cruise-expand-btn" @click="toggleExpanded(true)">
+              <span>{{ mobile ? '控制台' : '展开基建控制台' }}</span>
+              <n-icon :size="15"><ChevronForwardIcon /></n-icon>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 状态 2：基建控制台（桌面端左右双栏不滚外页 / 移动端原生三页签） -->
+      <div v-else class="console-panel">
+        <header class="console-topbar">
+          <div class="console-topbar-left">
+            <button
+              type="button"
+              class="console-back-btn"
+              aria-label="收起回巡航 HUD"
+              @click="toggleExpanded(false)"
+            >
+              <n-icon :size="15"><ArrowBackIcon /></n-icon>
+              <span>{{ mobile ? '巡航' : '巡航 HUD' }}</span>
+            </button>
+
+            <div v-if="mobile" class="mobile-tab-bar" role="tablist" aria-label="控制台分区">
               <button
                 type="button"
-                class="filter-pill"
-                :class="{ 'filter-pill--active': filterMode === 'all' }"
-                :aria-pressed="filterMode === 'all'"
-                @click="filterMode = 'all'"
+                role="tab"
+                class="mobile-tab"
+                :class="{ 'mobile-tab--active': activeTab === 'timeline' }"
+                :aria-selected="activeTab === 'timeline'"
+                @click="setActiveTab('timeline')"
+              >
+                时间轴
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="mobile-tab"
+                :class="{ 'mobile-tab--active': activeTab === 'map' }"
+                :aria-selected="activeTab === 'map'"
+                @click="setActiveTab('map')"
+              >
+                基建图
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="mobile-tab"
+                :class="{ 'mobile-tab--active': activeTab === 'media' }"
+                :aria-selected="activeTab === 'media'"
+                @click="setActiveTab('media')"
+              >
+                画面与副表
+              </button>
+            </div>
+            <span v-else class="console-heading">基建控制台</span>
+          </div>
+
+          <div class="console-topbar-right">
+            <button
+              v-if="selectedRoom"
+              type="button"
+              class="active-room-filter"
+              :class="`active-room-filter--${facilityTone(selectedRoom, plan)}`"
+              title="点击清除房间筛选"
+              @click="clearRoomFilter"
+            >
+              <span>仅看 {{ selectedRoomLabel }}</span>
+              <n-icon :size="13"><CloseIcon /></n-icon>
+            </button>
+          </div>
+        </header>
+
+        <div class="console-body">
+          <!-- 左栏（桌面常驻；移动端按页签分布） -->
+          <div
+            v-show="!mobile || activeTab === 'map' || activeTab === 'media'"
+            class="console-left"
+          >
+            <LogBaseMap
+              v-show="!mobile || activeTab === 'map'"
+              :rooms="baseRooms"
+              :selected-room="selectedRoom"
+              :compact="mobile"
+              :right-side-room-order="rightSideRoomOrder"
+              @select-room="selectRoom"
+            />
+
+            <section
+              v-if="planCondition.length > 0"
+              v-show="!mobile || activeTab === 'media'"
+              class="console-card subplan-card"
+              aria-label="当前激活的副表"
+            >
+              <div class="console-card-header">
+                <span>当前激活的副表</span>
+                <span class="console-card-count">{{ planCondition.length }}</span>
+              </div>
+              <div class="subplan-chips">
+                <span v-for="(cond, idx) in planCondition" :key="idx" class="subplan-chip">
+                  {{ cond }}
+                </span>
+              </div>
+            </section>
+
+            <section
+              v-if="hasScreenshot"
+              v-show="!mobile || activeTab === 'media'"
+              class="console-card screenshot-card"
+              aria-label="实时游戏画面"
+            >
+              <div class="console-card-header">
+                <span class="live-badge"><i />LIVE 画面</span>
+              </div>
+              <div class="screenshot-frame">
+                <ScreenshotPreviewImage :src="scBlob" />
+              </div>
+            </section>
+
+            <section
+              v-if="mobile && showDailyTasks && dailyItems.length > 0"
+              v-show="activeTab === 'media'"
+              class="console-card"
+              aria-label="今日任务"
+            >
+              <LogDailyStatus
+                :items="dailyItems"
+                :game-day="dailyGameDay"
+                :log-date="logDate"
+                :loading="dailyLoading"
+                standalone
+              />
+            </section>
+          </div>
+
+          <!-- 右栏：统一「过去 ← NOW → 未来」时间轴 -->
+          <div v-show="!mobile || activeTab === 'timeline'" class="console-right">
+            <div v-if="mobile && mobileQuickRooms.length > 0" class="mobile-room-chips">
+              <button
+                type="button"
+                class="room-quick-chip"
+                :class="{ 'room-quick-chip--active': !selectedRoom }"
+                @click="clearRoomFilter"
               >
                 全部
               </button>
               <button
+                v-for="room in mobileQuickRooms"
+                :key="room.id"
                 type="button"
-                class="filter-pill filter-pill--warn"
-                :class="{ 'filter-pill--active': filterMode === 'warn' }"
-                :aria-pressed="filterMode === 'warn'"
-                @click="filterMode = 'warn'"
+                class="room-quick-chip"
+                :class="[
+                  `room-quick-chip--${room.tone}`,
+                  {
+                    'room-quick-chip--active': selectedRoom === room.id,
+                    'room-quick-chip--warn': room.warningCount > 0
+                  }
+                ]"
+                @click="selectRoom(selectedRoom === room.id ? null : room.id)"
               >
-                告警{{ warningCount ? ` (${warningCount})` : '' }}
+                <span>{{ room.code }}</span>
+                <span v-if="room.warningCount > 0" class="chip-warn-dot" />
               </button>
             </div>
 
-            <button
-              type="button"
-              class="noise-pill"
-              :class="{ 'noise-pill--active': noiseReduction }"
-              :aria-pressed="noiseReduction"
-              title="开启后将连续的亚秒级「心情推算完成」折叠成一行，并清理多余微秒与占位文字"
-              @click="toggleNoiseReduction"
-            >
-              <n-icon :size="13"><SparklesIcon /></n-icon>
-              <span>降噪: {{ noiseReduction ? '开' : '关' }}</span>
-            </button>
-          </div>
+            <div class="timeline-controls">
+              <label class="timeline-search">
+                <n-icon :size="14" class="timeline-search-icon"><SearchIcon /></n-icon>
+                <input
+                  v-model="searchQuery"
+                  type="search"
+                  class="timeline-search-input"
+                  placeholder="筛选房间、干员或日志..."
+                  aria-label="筛选日志或排班任务"
+                />
+              </label>
 
-          <div ref="timelineScrollEl" class="timeline-scroll">
-            <!-- 过去：运行日志 -->
-            <div v-if="consoleLogEntries.length === 0" class="timeline-empty">
-              {{ selectedRoom ? '该房间暂无匹配日志' : '暂无日志记录' }}
-            </div>
-
-            <template v-for="entry in consoleLogEntries" :key="entry.key">
-              <div v-if="entry.kind === 'folded-calc'" class="folded-calc-block">
+              <div class="timeline-filter-group" role="group" aria-label="日志级别过滤">
                 <button
                   type="button"
-                  class="folded-calc-pill"
-                  :aria-expanded="expandedFoldKeys.has(entry.key)"
-                  @click="toggleFoldedGroup(entry.key)"
+                  class="filter-pill"
+                  :class="{ 'filter-pill--active': filterMode === 'all' }"
+                  :aria-pressed="filterMode === 'all'"
+                  @click="filterMode = 'all'"
                 >
-                  <n-icon :size="13"><SparklesIcon /></n-icon>
-                  <span>
-                    已折叠 {{ entry.count }} 条快速心情推算（{{ entry.firstClock }}–{{
-                      entry.lastClock
-                    }}，共 {{ entry.totalSec }}s）
-                  </span>
-                  <n-icon
-                    :size="13"
-                    class="folded-chevron"
-                    :class="{ 'folded-chevron--open': expandedFoldKeys.has(entry.key) }"
-                  >
-                    <ChevronDownIcon />
-                  </n-icon>
+                  全部
                 </button>
-                <div v-if="expandedFoldKeys.has(entry.key)" class="folded-calc-details">
-                  <div v-for="sub in entry.items" :key="sub.key" class="log-entry log-entry--dim">
-                    <span class="entry-clock">{{ sub.clock }}</span>
-                    <span class="entry-msg">{{ sub.rawText }}</span>
-                  </div>
-                </div>
-              </div>
-
-              <div
-                v-else
-                class="log-entry"
-                :class="{
-                  'log-entry--warn': entry.warning,
-                  'log-entry--dim': Boolean(entry.fastCalc)
-                }"
-              >
-                <span class="entry-clock">{{ entry.clock || '--:--:--' }}</span>
-                <div class="entry-body">
-                  <span v-if="entry.warning" class="level-tag">{{ entry.level }}</span>
-                  <template v-for="(token, tokenIdx) in entry.tokens" :key="tokenIdx">
-                    <span
-                      v-if="token.type === 'room'"
-                      class="token-room"
-                      :class="`token-room--${token.tone}`"
-                    >
-                      {{ token.label }}
-                    </span>
-                    <span v-else-if="token.type === 'operator'" class="token-operator">
-                      <LogOperator :name="token.name" :size="18" :show-name="true" />
-                    </span>
-                    <LogInventory v-else-if="token.type === 'inventory'" :items="token.items" />
-                    <LogItemToken
-                      v-else-if="token.type === 'item'"
-                      :name="token.name"
-                      :count="token.count"
-                    />
-                    <LogStage
-                      v-else-if="token.type === 'stage'"
-                      :code="token.code"
-                      :name="token.name"
-                    />
-                    <span v-else>{{ token.text }}</span>
-                  </template>
-                </div>
-                <SessionLink
-                  v-if="entry.at"
-                  class="entry-history-link"
-                  :to="{ name: 'log_schedule', query: { at: String(entry.at) } }"
-                  title="在日志调度中查看"
-                  aria-label="在日志调度中查看这条记录"
+                <button
+                  type="button"
+                  class="filter-pill filter-pill--warn"
+                  :class="{ 'filter-pill--active': filterMode === 'warn' }"
+                  :aria-pressed="filterMode === 'warn'"
+                  @click="filterMode = 'warn'"
                 >
-                  <n-icon :size="13"><TimeIcon /></n-icon>
-                </SessionLink>
-              </div>
-            </template>
-
-            <!-- NOW 分界线 -->
-            <div class="timeline-now-divider" role="separator" aria-label="当前时间分界线">
-              <span class="now-line" />
-              <span class="now-pill">
-                <i class="now-dot" :class="{ 'now-dot--live': running && !waiting }" />
-                <span>NOW</span>
-                <span v-if="logDate" class="now-date">{{ logDate }}</span>
-                <span class="now-status">
-                  {{ running ? (maintenancePause ? '计划暂停' : '运行中') : '待机' }}
-                </span>
-              </span>
-              <span class="now-line" />
-            </div>
-
-            <!-- 未来：即将执行的排班任务 -->
-            <div v-if="futureTasks.length === 0" class="timeline-empty">
-              {{ selectedRoom ? '该房间暂无待执行任务' : '暂无后续排班任务' }}
-            </div>
-
-            <div v-for="item in futureTasks" :key="item.key" class="future-task-row">
-              <div class="future-task-time">
-                <span class="future-rel">{{ item.relativeLabel }}</span>
-                <span class="future-clock">{{ item.clock }}</span>
+                  告警{{ warningCount ? ` (${warningCount})` : '' }}
+                </button>
               </div>
 
-              <div class="future-task-card">
-                <div class="future-task-title">
-                  <TaskActionSubjects
-                    v-if="item.row.actions?.length"
-                    :actions="item.row.actions"
-                    :facility-plan="plan"
-                    :size="20"
-                  />
-                  <template v-for="(token, idx) in item.row.heading" :key="idx">
-                    <span
-                      v-if="!item.row.actions?.length && token.type === 'operator'"
-                      class="token-operator"
-                    >
-                      <LogOperator :name="token.name" :size="20" :show-name="true" />
-                    </span>
-                    <span v-else-if="!item.row.actions?.length">{{ token.text }}</span>
-                  </template>
+              <button
+                type="button"
+                class="noise-pill"
+                :class="{ 'noise-pill--active': noiseReduction }"
+                :aria-pressed="noiseReduction"
+                title="开启后将连续的亚秒级「心情推算完成」折叠成一行，并清理多余微秒与占位文字"
+                @click="toggleNoiseReduction"
+              >
+                <n-icon :size="13"><SparklesIcon /></n-icon>
+                <span>降噪: {{ noiseReduction ? '开' : '关' }}</span>
+              </button>
+            </div>
+
+            <div ref="timelineScrollEl" class="timeline-scroll">
+              <!-- 过去：运行日志 -->
+              <div v-if="consoleLogEntries.length > 0" class="timeline-section-label">
+                过去 · 已发生
+              </div>
+              <div v-else class="timeline-empty">
+                {{ selectedRoom ? '该房间暂无匹配日志' : '暂无日志记录' }}
+              </div>
+
+              <template v-for="entry in consoleLogEntries" :key="entry.key">
+                <div
+                  v-if="entry.kind === 'group'"
+                  class="timeline-group-divider"
+                  :data-group="entry.group"
+                >
+                  <span class="timeline-rail" aria-hidden="true" />
+                  <span class="timeline-group-label">{{ entry.label }}</span>
+                  <span class="timeline-group-rule" aria-hidden="true" />
                 </div>
 
-                <div v-if="item.row.productSwitch" class="future-product-switch">
-                  <span class="token-room token-room--info">{{
-                    item.row.productSwitch.label
-                  }}</span>
-                  <span
-                    v-for="(product, idx) in [
-                      item.row.productSwitch.previous,
-                      item.row.productSwitch.target
-                    ]"
-                    :key="idx"
-                    class="product-item"
-                  >
-                    <span v-if="idx">→</span>
-                    <img
-                      v-if="product"
-                      :src="publicAsset(`/product/${product.icon ?? product.value}.png`)"
-                      width="16"
-                      height="16"
-                      alt=""
-                    />
-                    <span>{{ product?.label ?? '未知' }}</span>
-                  </span>
-                </div>
-
-                <div v-if="item.row.roomEntries?.length" class="future-room-list">
-                  <div
-                    v-for="[roomId, agents] in item.row.roomEntries"
-                    :key="roomId"
-                    class="future-room-row"
-                  >
-                    <span class="token-room" :class="`token-room--${facilityTone(roomId, plan)}`">
-                      {{ queueTaskRoom(item.row.task, roomId, plan) }}
-                    </span>
-                    <div class="future-agents">
-                      <span
-                        v-for="(agent, agentIdx) in agents"
-                        :key="`${roomId}:${agentIdx}:${agent}`"
-                        class="token-operator"
+                <div
+                  v-else-if="entry.kind === 'folded-calc' || entry.kind === 'folded-scene'"
+                  v-memo="[
+                    entry.key,
+                    entry.count,
+                    entry.totalSec,
+                    entry.totalWaitLabel,
+                    expandedFoldKeys.has(entry.key)
+                  ]"
+                  class="timeline-node timeline-node--past timeline-node--fold"
+                >
+                  <span class="timeline-rail" aria-hidden="true" />
+                  <span class="timeline-dot timeline-dot--fold" aria-hidden="true" />
+                  <div class="timeline-row">
+                    <span class="entry-clock entry-clock--muted">{{ entry.firstClock }}</span>
+                    <div class="entry-main">
+                      <button
+                        type="button"
+                        class="folded-calc-pill"
+                        :aria-expanded="expandedFoldKeys.has(entry.key)"
+                        @click="toggleFoldedGroup(entry.key)"
                       >
-                        <LogOperator :name="agent || '_'" :size="20" :show-name="showTaskNames" />
-                      </span>
+                        <n-icon v-if="entry.kind === 'folded-calc'" :size="12"
+                          ><SparklesIcon
+                        /></n-icon>
+                        <span v-if="entry.kind === 'folded-calc'">
+                          心情推算 ×{{ entry.count }} · {{ entry.totalSec.toFixed(3) }}秒
+                        </span>
+                        <span v-else>
+                          界面跳转 ×{{ entry.count }} · {{ entry.lastComment || entry.firstComment
+                          }}{{ entry.totalWaitLabel ? ` · 等 ${entry.totalWaitLabel}` : '' }}
+                        </span>
+                        <n-icon
+                          :size="12"
+                          class="folded-chevron"
+                          :class="{ 'folded-chevron--open': expandedFoldKeys.has(entry.key) }"
+                        >
+                          <ChevronDownIcon />
+                        </n-icon>
+                      </button>
+                      <div v-if="expandedFoldKeys.has(entry.key)" class="folded-calc-details">
+                        <div
+                          v-for="sub in entry.items"
+                          :key="sub.key"
+                          class="timeline-node timeline-node--nested"
+                        >
+                          <span class="timeline-rail" aria-hidden="true" />
+                          <span class="timeline-dot timeline-dot--fold" aria-hidden="true" />
+                          <div class="timeline-row">
+                            <span class="entry-clock entry-clock--muted">{{ sub.clock }}</span>
+                            <span class="entry-msg">{{ sub.rawText }}</span>
+                            <span v-if="sub.waitLabel" class="wait-duration-badge">{{
+                              sub.waitLabel
+                            }}</span>
+                          </div>
+                        </div>
+                      </div>
                     </div>
                   </div>
                 </div>
 
-                <div v-if="item.row.refreshTargets?.length" class="future-room-list">
+                <div
+                  v-else
+                  v-memo="[
+                    entry.key,
+                    entry.repeatCount,
+                    entry.expandable ? expandedDetailKeys.has(entry.detailKey) : false,
+                    entry.warning,
+                    entry.forecast ? isForecastExpanded(entry.key) : false
+                  ]"
+                  class="timeline-node timeline-node--past"
+                  :class="{
+                    'timeline-node--nested': entry.nestedDetail,
+                    'timeline-node--warn': entry.warning,
+                    'timeline-node--arrange': entry.category === 'arrange',
+                    'timeline-node--slow': Boolean(entry.slowCalc),
+                    'timeline-node--dim': Boolean(entry.fastCalc)
+                  }"
+                >
+                  <span class="timeline-rail" aria-hidden="true" />
                   <span
-                    v-for="(target, idx) in item.row.refreshTargets"
-                    :key="`${target.id}:${idx}`"
-                    class="token-room"
-                    :class="`token-room--${facilityTone(target.id, plan)}`"
-                  >
-                    {{ target.label }}
-                  </span>
+                    class="timeline-dot"
+                    :class="{
+                      'timeline-dot--warn': entry.warning || Boolean(entry.slowCalc),
+                      'timeline-dot--arrange':
+                        entry.category === 'arrange' || Boolean(entry.forecast)
+                    }"
+                    aria-hidden="true"
+                  />
+                  <div class="timeline-row">
+                    <span class="entry-clock" :class="{ 'entry-clock--warn': entry.warning }">
+                      {{ entry.clock || '--:--:--' }}
+                    </span>
+                    <div class="entry-main">
+                      <div v-if="entry.forecast" class="forecast-block">
+                        <div class="log-entry">
+                          <div class="entry-body">
+                            <span v-if="entry.warning" class="level-tag">{{ entry.level }}</span>
+                            <button
+                              type="button"
+                              class="forecast-toggle"
+                              :aria-expanded="isForecastExpanded(entry.key)"
+                              @click="toggleForecastGroup(entry.key)"
+                            >
+                              <span class="forecast-toggle-text">
+                                <template
+                                  v-for="(token, tIdx) in entry.forecast.tokens"
+                                  :key="`ft:${tIdx}`"
+                                >
+                                  <span
+                                    v-if="token.type === 'room'"
+                                    class="token-room"
+                                    :class="`token-room--${token.tone}`"
+                                  >
+                                    {{ token.label }}
+                                  </span>
+                                  <span
+                                    v-else-if="token.type === 'operator'"
+                                    class="token-operator"
+                                  >
+                                    <LogOperator :name="token.name" :size="18" :show-name="true" />
+                                  </span>
+                                  <span v-else>{{ token.text }}</span>
+                                </template>
+                              </span>
+                              <n-icon
+                                v-if="entry.forecast.rooms?.length"
+                                :size="12"
+                                class="folded-chevron"
+                                :class="{ 'folded-chevron--open': isForecastExpanded(entry.key) }"
+                              >
+                                <ChevronDownIcon />
+                              </n-icon>
+                            </button>
+                          </div>
+                          <SessionLink
+                            v-if="entry.at"
+                            class="entry-history-link"
+                            :to="{ name: 'log_schedule', query: { at: String(entry.at) } }"
+                            title="在日志调度中查看"
+                            aria-label="在日志调度中查看这条记录"
+                          >
+                            <n-icon :size="13"><TimeIcon /></n-icon>
+                          </SessionLink>
+                        </div>
+                        <div
+                          v-if="entry.forecast.rooms?.length && isForecastExpanded(entry.key)"
+                          class="forecast-rooms"
+                        >
+                          <div
+                            v-for="room in entry.forecast.rooms"
+                            :key="room.id"
+                            class="forecast-room-row"
+                          >
+                            <span class="token-room" :class="`token-room--${room.tone}`">
+                              {{ room.label }}
+                            </span>
+                            <span class="future-agents">
+                              <LogOperator
+                                v-for="(agent, aIdx) in room.agents"
+                                :key="`${room.id}:${aIdx}:${agent}`"
+                                :name="agent || '_'"
+                                :size="18"
+                                :show-name="
+                                  Boolean(agent) && !['_', 'Current', 'Free'].includes(agent)
+                                "
+                              />
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div
+                        v-else
+                        class="log-entry"
+                        :class="{
+                          'log-entry--warn': entry.warning,
+                          'log-entry--arrange': entry.category === 'arrange',
+                          'log-entry--scene': Boolean(entry.scene),
+                          'log-entry--dim': Boolean(entry.fastCalc)
+                        }"
+                      >
+                        <div class="entry-body">
+                          <span v-if="entry.warning" class="level-tag">{{ entry.level }}</span>
+                          <template v-for="(token, tokenIdx) in entry.tokens" :key="tokenIdx">
+                            <span
+                              v-if="token.type === 'room'"
+                              class="token-room"
+                              :class="`token-room--${token.tone}`"
+                            >
+                              {{ token.label }}
+                            </span>
+                            <span v-else-if="token.type === 'operator'" class="token-operator">
+                              <LogOperator :name="token.name" :size="18" :show-name="true" />
+                            </span>
+                            <LogInventory
+                              v-else-if="token.type === 'inventory'"
+                              :items="token.items"
+                            />
+                            <LogItemToken
+                              v-else-if="token.type === 'item' || token.type === 'order-operator'"
+                              :token="token"
+                              mute-experience
+                            />
+                            <LogStage
+                              v-else-if="token.type === 'stage'"
+                              :code="token.code"
+                              :drops="token.drops ?? []"
+                            />
+                            <span v-else>{{ token.text }}</span>
+                          </template>
+                          <LogInventory
+                            v-if="
+                              entry.inventory &&
+                              !entry.tokens.some((token) => token.type === 'inventory')
+                            "
+                            :items="entry.inventory"
+                          />
+                          <span
+                            v-if="entry.repeatCount > 1"
+                            class="repeat-count-badge"
+                            :title="`${entry.clock}–${entry.lastClock}`"
+                          >
+                            ×{{ entry.repeatCount }}
+                          </span>
+                          <span v-if="entry.waitLabel" class="wait-duration-badge">
+                            {{ entry.waitLabel }}
+                          </span>
+                          <span v-if="entry.slowCalc" class="slow-calc-badge">
+                            {{ entry.slowCalc.durationSec.toFixed(3) }} 秒
+                          </span>
+                        </div>
+                        <button
+                          v-if="entry.expandable"
+                          type="button"
+                          class="entry-detail-toggle"
+                          :aria-expanded="expandedDetailKeys.has(entry.detailKey)"
+                          :title="expandedDetailKeys.has(entry.detailKey) ? '收起详情' : '展开详情'"
+                          :aria-label="
+                            expandedDetailKeys.has(entry.detailKey) ? '收起详情' : '展开详情'
+                          "
+                          @click="toggleDetailGroup(entry.detailKey)"
+                        >
+                          <n-icon
+                            :size="12"
+                            class="folded-chevron"
+                            :class="{
+                              'folded-chevron--open': expandedDetailKeys.has(entry.detailKey)
+                            }"
+                          >
+                            <ChevronDownIcon />
+                          </n-icon>
+                        </button>
+                        <SessionLink
+                          v-if="entry.at"
+                          class="entry-history-link"
+                          :to="{ name: 'log_schedule', query: { at: String(entry.at) } }"
+                          title="在日志调度中查看"
+                          aria-label="在日志调度中查看这条记录"
+                        >
+                          <n-icon :size="13"><TimeIcon /></n-icon>
+                        </SessionLink>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </template>
+
+              <!-- NOW 分界线 -->
+              <div
+                v-if="filterMode !== 'warn'"
+                ref="nowDividerEl"
+                class="timeline-now-divider"
+                role="separator"
+                aria-label="当前时间分界线"
+              >
+                <span class="now-dot" :class="{ 'now-dot--live': running && !waiting }" />
+                <span class="now-pill">NOW</span>
+                <span class="now-line" />
+                <span class="now-meta">
+                  <span v-if="logDate">{{ logDate }} · </span>
+                  <span>{{
+                    isWorking
+                      ? '工作中'
+                      : running
+                        ? maintenancePause
+                          ? '计划暂停'
+                          : '运行中'
+                        : '待机'
+                  }}</span>
+                </span>
+              </div>
+
+              <!-- 未来：即将执行的排班任务 -->
+              <template v-if="filterMode !== 'warn'">
+                <div
+                  v-if="futureTasks.length > 0"
+                  class="timeline-section-label timeline-section-label--future"
+                >
+                  未来 · 即将执行
+                </div>
+                <div v-else class="timeline-empty">
+                  {{ selectedRoom ? '该房间暂无待执行任务' : '暂无后续排班任务' }}
                 </div>
 
-                <div v-if="item.row.mastery" class="future-mastery">
-                  <span v-if="item.row.mastery.room" class="token-room token-room--neutral">
-                    {{ item.row.mastery.label }}
-                  </span>
-                  <template v-for="(token, idx) in item.row.mastery.tokens" :key="idx">
-                    <LogOperator
-                      v-if="token.type === 'operator'"
-                      :name="token.name"
-                      :size="20"
-                      :show-name="true"
-                    />
-                    <span v-else-if="token.type === 'mastery'" class="future-mastery-icons">
-                      <template v-for="(level, pos) in token.levels" :key="pos">
-                        <span v-if="pos">→</span>
-                        <img
-                          v-if="masteryIcons[level]"
-                          :src="masteryIcons[level]"
-                          width="18"
-                          height="16"
-                          alt=""
+                <div
+                  v-for="(item, taskIdx) in futureTasks"
+                  :key="item.key"
+                  class="timeline-node timeline-node--future future-task-row"
+                  :class="{ 'future-task-row--next': taskIdx === 0 }"
+                >
+                  <span class="timeline-rail timeline-rail--dashed" aria-hidden="true" />
+                  <span
+                    class="timeline-dot timeline-dot--future"
+                    :class="{ 'timeline-dot--next': taskIdx === 0 }"
+                    aria-hidden="true"
+                  />
+                  <div class="future-task-box" :class="{ 'future-task-box--next': taskIdx === 0 }">
+                    <div class="future-task-time">
+                      <span class="future-rel" :class="{ 'future-rel--next': taskIdx === 0 }">
+                        {{ item.relativeLabel }}
+                      </span>
+                      <span class="future-clock">
+                        <span v-if="item.dayOffset > 0" class="future-day-tag">
+                          {{ item.dayOffset }}d
+                        </span>
+                        {{ item.clock.slice(0, 5) || item.clock }}
+                      </span>
+                    </div>
+
+                    <div class="future-task-card">
+                      <div class="future-task-title">
+                        <TaskActionSubjects
+                          v-if="item.row.actions?.length"
+                          :actions="item.row.actions"
+                          :facility-plan="plan"
+                          :size="20"
                         />
-                      </template>
-                    </span>
-                    <span v-else>{{ token.text }}</span>
-                  </template>
+                        <template v-for="(token, idx) in item.row.heading" :key="idx">
+                          <span
+                            v-if="!item.row.actions?.length && token.type === 'operator'"
+                            class="token-operator"
+                          >
+                            <LogOperator :name="token.name" :size="20" :show-name="true" />
+                          </span>
+                          <span v-else-if="!item.row.actions?.length">{{ token.text }}</span>
+                        </template>
+                        <button
+                          v-if="item.row.roomEntries?.length > 1"
+                          type="button"
+                          class="future-rooms-toggle"
+                          :aria-expanded="isTaskRoomsExpanded(item.key)"
+                          @click="toggleTaskRooms(item.key)"
+                        >
+                          {{
+                            isTaskRoomsExpanded(item.key)
+                              ? `收起 ${item.row.roomEntries.length} 间`
+                              : `展开 ${item.row.roomEntries.length} 间`
+                          }}
+                        </button>
+                      </div>
+
+                      <div v-if="item.row.productSwitch" class="future-product-switch">
+                        <span class="token-room token-room--info">{{
+                          item.row.productSwitch.label
+                        }}</span>
+                        <span
+                          v-for="(product, idx) in [
+                            item.row.productSwitch.previous,
+                            item.row.productSwitch.target
+                          ]"
+                          :key="idx"
+                          class="product-item"
+                        >
+                          <span v-if="idx">→</span>
+                          <img
+                            v-if="product"
+                            :src="publicAsset(`/product/${product.icon ?? product.value}.png`)"
+                            width="16"
+                            height="16"
+                            alt=""
+                          />
+                          <span>{{ product?.label ?? '未知' }}</span>
+                        </span>
+                      </div>
+
+                      <div
+                        v-if="
+                          item.row.roomEntries?.length &&
+                          (item.row.roomEntries.length === 1 || isTaskRoomsExpanded(item.key))
+                        "
+                        class="future-room-list"
+                      >
+                        <div
+                          v-for="[roomId, agents] in item.row.roomEntries"
+                          :key="roomId"
+                          class="future-room-row"
+                        >
+                          <span
+                            class="token-room"
+                            :class="`token-room--${facilityTone(roomId, plan)}`"
+                          >
+                            {{ queueTaskRoom(item.row.task, roomId, plan) }}
+                          </span>
+                          <div class="future-agents">
+                            <span
+                              v-for="(agent, agentIdx) in agents"
+                              :key="`${roomId}:${agentIdx}:${agent}`"
+                              class="token-operator"
+                            >
+                              <LogOperator
+                                :name="agent || '_'"
+                                :size="20"
+                                :show-name="showTaskNames"
+                              />
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+
+                      <div v-if="item.row.refreshTargets?.length" class="future-room-list">
+                        <span
+                          v-for="(target, idx) in item.row.refreshTargets"
+                          :key="`${target.id}:${idx}`"
+                          class="token-room"
+                          :class="`token-room--${facilityTone(target.id, plan)}`"
+                        >
+                          {{ target.label }}
+                        </span>
+                      </div>
+
+                      <div v-if="item.row.mastery" class="future-mastery">
+                        <span v-if="item.row.mastery.room" class="token-room token-room--neutral">
+                          {{ item.row.mastery.label }}
+                        </span>
+                        <template v-for="(token, idx) in item.row.mastery.tokens" :key="idx">
+                          <LogOperator
+                            v-if="token.type === 'operator'"
+                            :name="token.name"
+                            :size="20"
+                            :show-name="true"
+                          />
+                          <span v-else-if="token.type === 'mastery'" class="future-mastery-icons">
+                            <template v-for="(level, pos) in token.levels" :key="pos">
+                              <span v-if="pos">→</span>
+                              <img
+                                v-if="masteryIcons[level]"
+                                :src="masteryIcons[level]"
+                                width="18"
+                                height="16"
+                                alt=""
+                              />
+                            </template>
+                          </span>
+                          <span v-else>{{ token.text }}</span>
+                        </template>
+                      </div>
+                    </div>
+                  </div>
                 </div>
-              </div>
+              </template>
             </div>
           </div>
         </div>
       </div>
-    </div>
+    </Transition>
   </section>
 </template>
 
@@ -846,8 +1267,146 @@ watch(
 
 /* 巡航 HUD：只让交互悬浮层接管指针，其余空间透给背景 */
 .cruise-layer {
+  position: relative;
   justify-content: space-between;
   padding: 6px 2px 14px;
+}
+
+.cruise-lockscreen {
+  align-self: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  margin-top: clamp(8px, 3vh, 26px);
+  text-align: center;
+  user-select: none;
+}
+
+.cruise-lockscreen--idle {
+  margin-top: auto;
+  margin-bottom: 0;
+  padding-bottom: clamp(76px, calc(6vh + 56px), 116px);
+}
+
+.console-view--mobile .cruise-lockscreen--idle {
+  padding-bottom: clamp(72px, calc(6vh + 54px), 106px);
+}
+
+.cruise-bottom-stack {
+  align-self: flex-start;
+  margin-top: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+  max-width: 100%;
+}
+
+.console-view--mobile .cruise-bottom-stack {
+  width: 100%;
+}
+
+.cruise-lockscreen--docked {
+  align-self: flex-start;
+  align-items: flex-start;
+  text-align: left;
+  margin-top: 0;
+  gap: 4px;
+  padding-left: 2px;
+}
+
+.cruise-lockscreen--docked .cruise-server-hm {
+  font-size: clamp(30px, 3.8vw, 42px);
+}
+
+.cruise-lockscreen--docked .cruise-server-seconds {
+  font-size: clamp(15px, 1.8vw, 20px);
+}
+
+.console-view--mobile .cruise-lockscreen--docked .cruise-server-hm {
+  font-size: 28px;
+}
+
+.console-view--mobile .cruise-lockscreen--docked .cruise-server-seconds {
+  font-size: 14px;
+}
+
+.cruise-server-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 11px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mower-surface, #fff) 68%, transparent);
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 70%, transparent);
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mower-text-muted);
+  letter-spacing: 0.02em;
+}
+
+.cruise-server-clock {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 2px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: var(--mower-text);
+  text-shadow: 0 2px 14px color-mix(in srgb, var(--mower-page, #fbf9f5) 85%, transparent);
+}
+
+.cruise-server-hm {
+  font-size: clamp(44px, 6.2vw, 68px);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.02em;
+}
+
+.cruise-server-seconds {
+  font-size: clamp(20px, 2.5vw, 28px);
+  font-weight: 600;
+  opacity: 0.72;
+}
+
+.cruise-standby-pill {
+  margin-top: 2px;
+  padding: 3px 12px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mower-surface, #fff) 72%, transparent);
+  backdrop-filter: blur(12px);
+  border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 70%, transparent);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--mower-text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .console-morph-enter-active {
+    transition:
+      opacity 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 280ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .console-morph-leave-active {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    transition:
+      opacity 200ms ease,
+      transform 200ms ease;
+  }
+
+  .console-morph-enter-from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.985);
+  }
+
+  .console-morph-leave-to {
+    opacity: 0;
+    transform: translateY(-8px) scale(0.985);
+  }
 }
 
 .cruise-top-right {
@@ -929,6 +1488,10 @@ watch(
   background: var(--mower-success, #2d8a64);
 }
 
+.daily-dot--attempted {
+  background: var(--mower-warning, #c47222);
+}
+
 .cruise-popover-body {
   max-width: 340px;
 }
@@ -964,48 +1527,60 @@ watch(
   border-radius: 14px;
 }
 
-.cruise-ring-wrap {
-  position: relative;
+.cruise-countdown-block {
   flex: none;
-  width: 52px;
-  height: 52px;
-  display: inline-flex;
-  align-items: center;
+  display: flex;
+  flex-direction: column;
   justify-content: center;
+  gap: 6px;
+  min-width: 96px;
 }
 
-.cruise-hud--mobile .cruise-ring-wrap {
-  width: 46px;
-  height: 46px;
+.cruise-hud--mobile .cruise-countdown-block {
+  min-width: 78px;
 }
 
-.cruise-ring-svg {
-  width: 100%;
-  height: 100%;
-  transform: rotate(-90deg);
-}
-
-.cruise-ring-track {
-  fill: none;
-  stroke: color-mix(in srgb, var(--mower-text) 12%, transparent);
-  stroke-width: 4;
-}
-
-.cruise-ring-progress {
-  fill: none;
-  stroke: var(--mower-primary, #8b2942);
-  stroke-width: 4;
-  stroke-linecap: round;
-  transition: stroke-dashoffset 400ms ease;
-}
-
-.cruise-ring-text {
-  position: absolute;
+.cruise-countdown-value {
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
+  font-size: clamp(26px, 3vw, 34px);
   font-weight: 700;
+  line-height: 1;
   font-variant-numeric: tabular-nums;
-  color: var(--mower-text);
+  letter-spacing: -0.02em;
+  color: var(--mower-primary, #8b2942);
+}
+
+.cruise-hud--mobile .cruise-countdown-value {
+  font-size: 24px;
+}
+
+.cruise-countdown-value--working {
+  font-size: clamp(20px, 2.2vw, 24px);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.cruise-hud--mobile .cruise-countdown-value--working {
+  font-size: 18px;
+}
+
+.cruise-countdown-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--mower-text) 12%, transparent);
+  overflow: hidden;
+}
+
+.cruise-countdown-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--mower-primary, #8b2942);
+  transition: width 400ms ease;
+}
+
+.cruise-countdown-fill--working {
+  background: var(--mower-success, #2d8a64);
 }
 
 .cruise-hud-main {
@@ -1048,6 +1623,14 @@ watch(
   font-weight: 700;
   color: var(--mower-primary, #8b2942);
   flex: none;
+  white-space: nowrap;
+}
+
+.cruise-day-tag,
+.future-day-tag {
+  margin-right: 3px;
+  font-weight: 700;
+  color: var(--mower-primary-text, var(--mower-primary, #8b2942));
 }
 
 .cruise-task-title {
@@ -1209,9 +1792,9 @@ watch(
 }
 
 .console-left {
-  flex: 0 0 51%;
+  flex: 0 0 52%;
   min-width: 340px;
-  max-width: 620px;
+  max-width: 660px;
   min-height: 0;
   display: flex;
   flex-direction: column;
@@ -1233,7 +1816,7 @@ watch(
   gap: 8px;
   padding: 12px 14px;
   border-radius: var(--mower-radius-lg, 14px);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 72%, transparent);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
   backdrop-filter: blur(18px) saturate(1.1);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   box-shadow: var(--mower-shadow-1);
@@ -1305,19 +1888,31 @@ watch(
 
 /* 右栏时间轴 */
 .console-right {
+  position: relative;
+  isolation: isolate;
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding: 12px 14px;
+  gap: 5px;
+  padding: 8px 12px;
   border-radius: var(--mower-radius-lg, 14px);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 74%, transparent);
-  backdrop-filter: blur(18px) saturate(1.1);
+  background: transparent;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   box-shadow: var(--mower-shadow-1);
   overflow: hidden;
+}
+
+.console-right::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
+  backdrop-filter: blur(18px) saturate(1.1);
+  pointer-events: none;
 }
 
 .console-view--mobile .console-right {
@@ -1346,8 +1941,8 @@ watch(
   padding: 3px 10px;
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 80%, transparent);
-  background: color-mix(in srgb, var(--mower-surface-muted, #f6f4ef) 68%, transparent);
-  color: var(--mower-text-2);
+  background: color-mix(in srgb, var(--mower-control-surface, #f5f2ec) 68%, transparent);
+  color: var(--mower-text);
   font: inherit;
   font-size: 12px;
   font-weight: 600;
@@ -1447,47 +2042,185 @@ watch(
 }
 
 .noise-pill--active {
-  color: var(--mower-primary, #8b2942);
+  color: var(--mower-primary-text, var(--mower-primary, #8b2942));
   border-color: color-mix(in srgb, var(--mower-primary, #8b2942) 34%, transparent);
-  background: color-mix(in srgb, var(--mower-primary, #8b2942) 10%, transparent);
+  background: var(
+    --mower-primary-block,
+    color-mix(in srgb, var(--mower-primary, #8b2942) 10%, transparent)
+  );
 }
 
 .timeline-scroll {
   flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
+  overflow-anchor: none;
+  contain: layout style;
+  will-change: scroll-position;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 0;
   padding-right: 4px;
 }
 
-.timeline-empty {
-  padding: 14px 8px;
-  text-align: center;
-  font-size: 12.5px;
+.timeline-section-label {
+  padding: 1px 0 3px 22px;
+  font-size: 11px;
+  font-weight: 600;
   color: var(--mower-text-muted);
 }
 
-.folded-calc-block {
+.timeline-section-label--future {
+  color: var(--mower-primary-text, var(--mower-primary, #8b2942));
+}
+
+.timeline-group-divider {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 18px;
+  padding: 2px 0 2px 22px;
+  contain: layout style;
+  color: var(--mower-text-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.timeline-group-label {
+  flex: none;
+  padding: 0 4px;
+  letter-spacing: 0.03em;
+}
+
+.timeline-group-rule {
+  flex: 1 1 auto;
+  height: 1px;
+  background: var(--mower-divider, color-mix(in srgb, var(--mower-text) 14%, transparent));
+}
+
+.timeline-empty {
+  padding: 10px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--mower-text-muted);
+}
+
+/* 左侧时间轴节点 */
+.timeline-node {
+  position: relative;
+  padding: 1px 0 1px 22px;
+  contain: layout style;
+}
+
+.timeline-node--nested {
+  padding: 1px 0 1px 32px;
+}
+
+.timeline-rail {
+  position: absolute;
+  left: 7px;
+  top: 0;
+  bottom: 0;
+  width: 1px;
+  background: var(--mower-divider, color-mix(in srgb, var(--mower-text) 14%, transparent));
+}
+
+.timeline-rail--dashed {
+  width: 0;
+  background: transparent;
+  border-left: 1px dashed var(--mower-border, #e2e4ea);
+}
+
+.timeline-dot {
+  position: absolute;
+  left: 4.5px;
+  top: 8px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--mower-divider, color-mix(in srgb, var(--mower-text) 20%, transparent));
+}
+
+.timeline-dot--warn {
+  background: var(--mower-warning, #c47222);
+}
+
+.timeline-dot--arrange {
+  background: var(--mower-primary, #8b2942);
+}
+
+.timeline-dot--fold {
+  left: 5px;
+  top: 9px;
+  width: 5px;
+  height: 5px;
+  background: var(--mower-text-muted);
+}
+
+.timeline-dot--future {
+  top: 11px;
+  width: 6px;
+  height: 6px;
+  background: var(--mower-page, #fbf9f5);
+  border: 1.5px solid var(--mower-primary, #8b2942);
+}
+
+.timeline-dot--next {
+  background: var(--mower-primary, #8b2942);
+}
+
+.timeline-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+}
+
+.entry-main {
+  flex: 1 1 auto;
+  min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
+}
+
+.entry-clock {
+  flex: none;
+  width: 52px;
+  padding-top: 1px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  color: var(--mower-primary-text, var(--mower-primary, #8b2942));
+  font-variant-numeric: tabular-nums;
+}
+
+.entry-clock--warn {
+  color: var(--mower-warning, #c47222);
+}
+
+.entry-clock--muted {
+  color: var(--mower-text-muted);
 }
 
 .folded-calc-pill {
   align-self: flex-start;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 3px 10px;
+  gap: 5px;
+  padding: 2px 9px;
   border-radius: 999px;
-  border: 1px dashed color-mix(in srgb, var(--mower-primary, #8b2942) 32%, transparent);
-  background: color-mix(in srgb, var(--mower-primary, #8b2942) 7%, transparent);
-  color: var(--mower-text-2);
+  border: 1px solid var(--mower-divider, color-mix(in srgb, var(--mower-text) 14%, transparent));
+  background: var(--mower-control-surface, color-mix(in srgb, var(--mower-text) 5%, transparent));
+  color: var(--mower-text-muted);
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
+}
+
+.folded-calc-pill:hover {
+  border-color: color-mix(in srgb, var(--mower-primary, #8b2942) 35%, transparent);
+  color: var(--mower-text);
 }
 
 .folded-chevron {
@@ -1501,19 +2234,24 @@ watch(
 .folded-calc-details {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  padding-left: 14px;
-  border-left: 2px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
+  gap: 2px;
+  margin-top: 2px;
+}
+
+.entry-msg {
+  font-size: 12px;
+  color: var(--mower-text-muted);
+  overflow-wrap: anywhere;
 }
 
 .log-entry {
   display: flex;
   align-items: baseline;
-  gap: 8px;
-  padding: 4px 6px;
-  border-radius: 7px;
-  font-size: 13px;
-  line-height: 1.5;
+  gap: 6px;
+  padding: 1px 5px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
   color: var(--mower-text);
 }
 
@@ -1522,27 +2260,121 @@ watch(
 }
 
 .log-entry--warn {
-  background: color-mix(in srgb, var(--mower-warning, #b77729) 12%, transparent);
+  padding: 4px 8px;
+  background: color-mix(in srgb, var(--mower-warning, #b77729) 10%, transparent);
   border-left: 3px solid var(--mower-warning, #b77729);
 }
 
-.log-entry--dim {
-  opacity: 0.72;
-  font-size: 12.5px;
+.log-entry--arrange {
+  padding: 2px 6px;
+  background: color-mix(in srgb, var(--mower-text) 4.5%, transparent);
 }
 
-.entry-clock {
-  flex: none;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11.5px;
+.log-entry--scene {
+  font-style: italic;
   color: var(--mower-text-muted);
-  font-variant-numeric: tabular-nums;
+}
+
+.log-entry--dim {
+  opacity: 0.78;
+  font-size: 12px;
 }
 
 .entry-body {
   flex: 1 1 auto;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+
+.repeat-count-badge,
+.wait-duration-badge {
+  display: inline-block;
+  margin-left: 5px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 10.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(--mower-control-surface, color-mix(in srgb, var(--mower-text) 8%, transparent));
+  color: var(--mower-text-muted);
+}
+
+.entry-detail-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--mower-text-muted);
+  cursor: pointer;
+}
+
+.entry-detail-toggle:hover {
+  background: color-mix(in srgb, var(--mower-text) 8%, transparent);
+  color: var(--mower-text);
+}
+
+.slow-calc-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  background: var(
+    --mower-warning-block,
+    color-mix(in srgb, var(--mower-warning, #c47222) 15%, transparent)
+  );
+  color: var(--mower-warning, #c47222);
+}
+
+.forecast-block {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 6px 2px;
+}
+
+.forecast-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--mower-text);
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.5;
+  text-align: left;
+  cursor: pointer;
+}
+
+.forecast-toggle-text {
+  overflow-wrap: anywhere;
+}
+
+.forecast-rooms {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding-left: 2px;
+}
+
+.forecast-room-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
 }
 
 .entry-history-link {
@@ -1563,7 +2395,10 @@ watch(
   border-radius: 4px;
   font-size: 11px;
   font-weight: 700;
-  background: color-mix(in srgb, var(--mower-warning, #b77729) 22%, transparent);
+  background: var(
+    --mower-warning-block,
+    color-mix(in srgb, var(--mower-warning, #b77729) 18%, transparent)
+  );
   color: var(--mower-warning, #b77729);
 }
 
@@ -1599,7 +2434,7 @@ watch(
 
 .token-room--neutral,
 .room-badge--neutral {
-  color: var(--mower-text-2);
+  color: var(--mower-text);
   background: color-mix(in srgb, var(--mower-text) 8%, transparent);
 }
 
@@ -1613,67 +2448,92 @@ watch(
 }
 
 /* NOW 分界线 */
+@keyframes nowPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
 .timeline-now-divider {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin: 8px 0;
-}
-
-.now-line {
-  flex: 1 1 auto;
-  height: 1px;
-  background: linear-gradient(
-    90deg,
-    transparent,
-    color-mix(in srgb, var(--mower-primary, #8b2942) 55%, transparent),
-    transparent
-  );
-}
-
-.now-pill {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 10px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--mower-primary, #8b2942) 14%, var(--mower-surface, #fff) 86%);
-  color: var(--mower-primary, #8b2942);
-  font-size: 11px;
-  font-weight: 700;
+  padding: 5px 0 5px 22px;
+  margin: 2px 0;
 }
 
 .now-dot {
-  width: 7px;
-  height: 7px;
+  position: absolute;
+  left: 3px;
+  width: 9px;
+  height: 9px;
   border-radius: 50%;
   background: var(--mower-text-muted);
 }
 
 .now-dot--live {
-  background: var(--mower-success, #2d8a64);
+  background: var(--mower-primary, #8b2942);
+  animation: nowPulse 1.8s ease-in-out infinite;
 }
 
-.now-date,
-.now-status {
-  font-weight: 500;
-  color: var(--mower-text-2);
+.now-pill {
+  flex: none;
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--mower-primary, #8b2942);
+  color: var(--mower-primary-contrast, #fff);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+}
+
+.now-line {
+  flex: 1 1 auto;
+  height: 1px;
+  background: color-mix(in srgb, var(--mower-primary, #8b2942) 65%, transparent);
+}
+
+.now-meta {
+  flex: none;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--mower-text-muted);
 }
 
 /* 未来排班任务 */
 .future-task-row {
+  padding: 2px 0 2px 22px;
+}
+
+.future-task-box {
   display: flex;
   align-items: flex-start;
   gap: 10px;
-  padding: 6px 8px;
-  border-radius: 9px;
-  background: color-mix(in srgb, var(--mower-surface-muted, #f6f4ef) 58%, transparent);
-  border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 65%, transparent);
+  min-width: 0;
+  padding: 2px 4px;
+}
+
+.future-task-box--next {
+  padding: 7px 10px;
+  border-radius: 10px;
+  background: var(
+    --mower-primary-block,
+    color-mix(in srgb, var(--mower-primary, #8b2942) 12%, transparent)
+  );
+  border: 1px solid color-mix(in srgb, var(--mower-primary, #8b2942) 70%, transparent);
 }
 
 .future-task-time {
   flex: none;
-  width: 62px;
+  min-width: 64px;
+  width: auto;
   display: flex;
   flex-direction: column;
   gap: 1px;
@@ -1683,13 +2543,19 @@ watch(
 
 .future-rel {
   font-size: 11.5px;
+  font-weight: 600;
+  color: var(--mower-text);
+}
+
+.future-rel--next {
   font-weight: 700;
-  color: var(--mower-primary, #8b2942);
+  color: var(--mower-primary-text, var(--mower-primary, #8b2942));
 }
 
 .future-clock {
   font-size: 11px;
   color: var(--mower-text-muted);
+  white-space: nowrap;
 }
 
 .future-task-card {
@@ -1697,16 +2563,32 @@ watch(
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 4px;
 }
 
 .future-task-title {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
-  font-size: 13px;
+  gap: 5px;
+  font-size: 12.5px;
   font-weight: 600;
+  color: var(--mower-text);
+}
+
+.future-rooms-toggle {
+  padding: 1px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: var(--mower-control-surface, color-mix(in srgb, var(--mower-text) 7%, transparent));
+  color: var(--mower-text-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.future-rooms-toggle:hover {
   color: var(--mower-text);
 }
 
@@ -1748,12 +2630,18 @@ watch(
 
 /* 暗色主题微调 */
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-pill,
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-server-eyebrow,
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-standby-pill,
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-hud,
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .console-back-btn,
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .mobile-tab-bar,
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .console-card,
-:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .console-right {
-  background: color-mix(in srgb, var(--mower-surface, #3b4252) 68%, transparent);
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .console-right::before {
+  background: color-mix(in srgb, var(--mower-surface, #3b4252) 62%, transparent);
+}
+
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-server-clock {
+  text-shadow: 0 2px 16px rgba(18, 22, 30, 0.72);
 }
 
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .cruise-pill--primary {
@@ -1765,11 +2653,75 @@ watch(
   color: var(--mower-text);
 }
 
-:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .future-task-row {
-  background: color-mix(in srgb, var(--mower-surface-muted, #434c5e) 54%, transparent);
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .room-quick-chip {
+  background: color-mix(in srgb, var(--mower-control-surface, #434c5e) 68%, transparent);
 }
 
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .filter-pill--active {
-  background: color-mix(in srgb, var(--mower-surface-muted, #434c5e) 95%, transparent);
+  background: color-mix(in srgb, var(--mower-control-surface, #434c5e) 95%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cruise-top-right,
+  .cruise-hud-main,
+  .cruise-expand-btn {
+    transition:
+      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .cruise-bottom-stack,
+  .cruise-lockscreen--idle {
+    transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .cruise-hud {
+    transition:
+      background-color 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      border-color 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      box-shadow 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+}
+
+.cruise-layer--quiet .cruise-top-right {
+  opacity: 0;
+  transform: translateY(-6px);
+  pointer-events: none;
+}
+
+.cruise-layer--quiet .cruise-bottom-stack {
+  transform: translateY(34px);
+}
+
+.cruise-layer--quiet .cruise-lockscreen--idle {
+  transform: translateY(24px);
+}
+
+.cruise-layer--quiet .cruise-hud,
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark'])
+  .cruise-layer--quiet
+  .cruise-hud {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  pointer-events: none;
+}
+
+.cruise-layer--quiet .cruise-hud-main,
+.cruise-layer--quiet .cruise-expand-btn {
+  opacity: 0;
+  transform: translateX(-6px);
+  pointer-events: none;
+}
+
+.cruise-layer--quiet .cruise-countdown-value {
+  text-shadow: 0 2px 14px color-mix(in srgb, var(--mower-page, #fbf9f5) 88%, transparent);
+}
+
+:is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark'])
+  .cruise-layer--quiet
+  .cruise-countdown-value {
+  text-shadow: 0 2px 16px rgba(18, 22, 30, 0.78);
 }
 </style>

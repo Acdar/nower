@@ -2357,6 +2357,41 @@ def _roster(operators) -> str:
     return " ".join(_roster_tokens(operators))
 
 
+def _stationed_room_operators(op_data) -> dict[str, list[str]]:
+    """读取运行期内存中各房间当前实际进驻的非占位干员名单。"""
+    operators = getattr(op_data, "operators", None)
+    if not isinstance(operators, dict):
+        return {}
+    try:
+        items = tuple(operators.items())
+    except RuntimeError:
+        items = tuple(operators.copy().items())
+
+    placeholders = {"", "_", "Current", "Free"}
+    grouped: dict[str, list[tuple[int, str]]] = {}
+    for key_name, op in items:
+        raw_name = getattr(op, "name", key_name)
+        if not isinstance(raw_name, str) or raw_name in placeholders:
+            continue
+        room = getattr(op, "current_room", "")
+        if not isinstance(room, str) or not room:
+            continue
+        raw_index = getattr(op, "current_index", -1)
+        sort_index = raw_index if isinstance(raw_index, int) and raw_index >= 0 else 999
+        grouped.setdefault(room, []).append((sort_index, raw_name))
+
+    result: dict[str, list[str]] = {}
+    for room, entries in grouped.items():
+        entries.sort(key=lambda item: (item[0], item[1]))
+        names: list[str] = []
+        for _, name in entries:
+            if name not in names:
+                names.append(name)
+        if names:
+            result[room] = names
+    return result
+
+
 def _facility_names(op_data) -> dict:
     """房间键 → 设施中文名（贸易站/制造站/发电站）。
 
@@ -2415,9 +2450,7 @@ def _task_summary_title(
     try:
         from arknights_mower.utils.task_presentation import build_task_presentation
 
-        presentation = build_task_presentation(
-            task, op_data, predecessors=predecessors
-        )
+        presentation = build_task_presentation(task, op_data, predecessors=predecessors)
         title = str(presentation.get("title") or "").strip()
         if title:
             return title
@@ -2561,6 +2594,7 @@ def get_status():
         ),
         "crash_recovery": crash_notice,
         "plan_condition": [],
+        "room_operators": {},
         "status": "stopped",
         "scheduled_start_at": start_at,
         "stop_after_round": bool(
@@ -2595,6 +2629,7 @@ def get_status():
         if base_scheduler is not None:
             op_data = base_scheduler.op_data
             if op_data is not None:
+                response["room_operators"] = _stationed_room_operators(op_data)
                 response["plan_condition"] = list(op_data.plan_condition)
                 for idx, plan in enumerate(op_data.backup_plans):
                     if response["plan_condition"][idx]:

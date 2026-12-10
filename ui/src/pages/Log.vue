@@ -83,6 +83,11 @@ const {
   consoleSelectedRoom: console_selected_room,
   consoleNoiseReduction: console_noise_reduction
 } = storeToRefs(workspace)
+const CRUISE_QUIET_DELAY = 4000
+const cruise_quiet = ref(false)
+const cruise_popover_open = ref(false)
+let cruise_quiet_timer
+let last_cruise_pointer = null
 function toggle_running_log_mode() {
   void gui_store.setRunningLogMode(is_modern_log.value ? 'classic' : 'modern')
 }
@@ -93,6 +98,7 @@ const {
   running,
   status: worker_status,
   plan_condition,
+  room_operators,
   log_lines,
   task_list,
   waiting,
@@ -223,6 +229,14 @@ watch(log_layout, (container) => {
 watch(is_modern_log, () => {
   finish_log_view_transition()
 })
+
+watch(
+  [is_modern_log, log_idle, console_expanded],
+  ([modern, idle, expanded]) => {
+    if (modern && idle && expanded) console_expanded.value = false
+  },
+  { immediate: true }
+)
 const action_bar = ref(null)
 const action_group = ref(null)
 const IDLE_MOTION = { duration: 560, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }
@@ -1051,10 +1065,12 @@ onMounted(() => {
   if (action_bar.value) layoutObserver.observe(action_bar.value)
   restore_log_layout()
   db_load_stats()
+  bind_cruise_activity()
 })
 
 onBeforeUnmount(finish_log_view_transition)
 onUnmounted(() => {
+  unbind_cruise_activity()
   workspace.layout = { ...layout_preference }
   workspace.wideLayout = rail_layout.value
   workspace.mobileScreenshotHeight = mobile_screenshot_height
@@ -1339,6 +1355,9 @@ const bg_transform = computed(() => {
 })
 
 const bg_origin = computed(() => {
+  if (is_modern_log.value) {
+    return theme.value == 'light' ? '50% 67.2%' : '50% 52.1%'
+  }
   if (rail_mode.value) {
     if (log_column_on_right.value) {
       return theme.value == 'light' ? '53.5% 67.2%' : '44.4% 52.1%'
@@ -1460,6 +1479,65 @@ const db_sel = ref({})
 const db_dialog = useDialog()
 const db_message = useMessage()
 const show_db_admin = ref(false)
+const cruise_quiet_eligible = computed(
+  () =>
+    is_modern_log.value &&
+    !console_expanded.value &&
+    !mobile.value &&
+    !log_pending.value &&
+    page_visible.value &&
+    !show_task.value &&
+    !show_db_admin.value &&
+    !show_view_controls.value &&
+    !cruise_popover_open.value
+)
+function clear_cruise_quiet_timer() {
+  clearTimeout(cruise_quiet_timer)
+  cruise_quiet_timer = undefined
+}
+function schedule_cruise_quiet() {
+  clear_cruise_quiet_timer()
+  if (!cruise_quiet_eligible.value) return
+  cruise_quiet_timer = setTimeout(() => {
+    if (cruise_quiet_eligible.value) cruise_quiet.value = true
+  }, CRUISE_QUIET_DELAY)
+}
+function wake_cruise_controls(event) {
+  if (event?.type === 'pointermove') {
+    const x = event.clientX
+    const y = event.clientY
+    if (last_cruise_pointer && last_cruise_pointer.x === x && last_cruise_pointer.y === y) return
+    last_cruise_pointer = { x, y }
+  }
+  cruise_quiet.value = false
+  schedule_cruise_quiet()
+}
+function bind_cruise_activity() {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+  for (const eventName of ['pointermove', 'pointerdown', 'keydown', 'wheel', 'focusin']) {
+    window.addEventListener(eventName, wake_cruise_controls, { passive: true })
+  }
+  schedule_cruise_quiet()
+}
+function unbind_cruise_activity() {
+  clear_cruise_quiet_timer()
+  if (typeof window === 'undefined' || typeof window.removeEventListener !== 'function') return
+  for (const eventName of ['pointermove', 'pointerdown', 'keydown', 'wheel', 'focusin']) {
+    window.removeEventListener(eventName, wake_cruise_controls)
+  }
+}
+watch(
+  cruise_quiet_eligible,
+  (eligible) => {
+    if (!eligible) {
+      clear_cruise_quiet_timer()
+      cruise_quiet.value = false
+    } else {
+      schedule_cruise_quiet()
+    }
+  },
+  { immediate: true }
+)
 const db_maintenance = ref(null)
 const db_limit = ref(null)
 const db_busy = ref(false)
@@ -1582,10 +1660,11 @@ async function db_delete(keys) {
     :class="{
       'home-container--modern': is_modern_log,
       'home-container--console-open': is_modern_log && console_expanded,
+      'home-container--cruise-quiet': is_modern_log && !console_expanded && cruise_quiet,
       'home-container--mobile': mobile,
       'home-container--pending': log_pending,
       'home-container--booting': !bootRevealed,
-      'home-container--idle': log_idle && !is_modern_log,
+      'home-container--idle': log_idle,
       'home-container--rail': !is_modern_log && rail_mode,
       'home-container--log-right': !is_modern_log && rail_mode && log_column_on_right,
       'home-container--log-in-rail':
@@ -1620,6 +1699,7 @@ async function db_delete(keys) {
       :sc-preview="sc_preview"
       :sc-blob="sc_blob"
       :running="running"
+      :worker-status="worker_status"
       :waiting="waiting"
       :maintenance-pause="maintenance_pause"
       :stop-after-round="stop_after_round"
@@ -1629,10 +1709,15 @@ async function db_delete(keys) {
       :show-task-names="show_task_names"
       :auto-scroll="auto_scroll"
       :mastery-icons="mastery_icons"
+      :concise="log_concise"
+      :right-side-room-order="config_store.right_side_room_order"
+      :room-operators="room_operators"
+      :cruise-quiet="cruise_quiet"
       v-model:expanded="console_expanded"
       v-model:active-tab="console_tab"
       v-model:selected-room="console_selected_room"
       v-model:noise-reduction="console_noise_reduction"
+      @update:popover-open="cruise_popover_open = $event"
     />
     <section
       v-else
@@ -2136,7 +2221,7 @@ async function db_delete(keys) {
         class="log-view-controls"
         role="group"
         aria-label="日志显示选项"
-        :inert="(!is_modern_log && log_idle) || null"
+        :inert="log_idle || null"
       >
         <div v-if="!mobile" class="view-toggle-island">
           <n-button
@@ -2186,7 +2271,7 @@ async function db_delete(keys) {
           @clickoutside="dismiss_view_controls"
           :theme-overrides="{
             padding: '4px',
-            borderRadius: '999px',
+            borderRadius: is_modern_log ? '12px' : '999px',
             color: theme === 'dark' ? 'rgba(52, 52, 58, 0.96)' : 'rgba(255, 255, 255, 0.96)',
             ...(theme === 'dark'
               ? { boxShadow: '0 0 0 1px rgba(255, 255, 255, 0.12), 0 8px 24px rgba(0, 0, 0, 0.45)' }
@@ -3537,6 +3622,16 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
     transition: --log-rail-entry 180ms cubic-bezier(0.32, 0.72, 0, 1);
   }
 
+  .home-container--modern .log-bg {
+    transition:
+      opacity 320ms cubic-bezier(0.22, 1, 0.36, 1),
+      --log-rail-entry 180ms cubic-bezier(0.32, 0.72, 0, 1);
+  }
+
+  .home-container--modern .log-bg::before {
+    transition: filter 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .home-container--rail .log-bg {
     transition: --log-rail-entry var(--log-startup-reveal);
   }
@@ -3565,6 +3660,18 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
     background-size: contain;
     background-position: center bottom;
     transform: none;
+  }
+}
+
+.home-container--modern.home-container--mobile .log-bg {
+  inset: 0;
+  height: auto;
+
+  &::before {
+    background-size: cover;
+    background-position: v-bind(bg_position);
+    transform: scale(1.08);
+    transform-origin: 50% 45%;
   }
 }
 
@@ -3715,7 +3822,25 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
   height: 100%;
 }
 
-.home-container--modern:not(.home-container--console-open) .log-bg {
+.home-container--modern.home-container--idle {
+  .log-console-shell {
+    grid-row: 1 / -1;
+    grid-column: 1;
+    opacity: 1;
+    visibility: visible;
+  }
+
+  .log-toolbar {
+    z-index: 3;
+    pointer-events: none;
+  }
+
+  .action-container {
+    pointer-events: auto;
+  }
+}
+
+.home-container--modern .log-bg {
   -webkit-mask-image: linear-gradient(
     to bottom,
     rgb(0 0 0 / 92%) 0%,
@@ -3732,6 +3857,10 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
   );
 }
 
+.home-container--modern.home-container--console-open .log-bg::before {
+  filter: blur(10px);
+}
+
 .home-container--modern .view-toggle-icon--slashed::after {
   display: none;
 }
@@ -3743,26 +3872,6 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
     padding-inline: 16px;
     font-size: 14px;
     border-radius: 10px;
-  }
-
-  .view-toggle-island {
-    gap: 2px;
-    padding: 3px;
-  }
-
-  .view-toggle-island :deep(.view-toggle) {
-    min-width: 38px;
-    min-height: 38px;
-    border-radius: 999px;
-  }
-
-  .view-toggle-island :deep(.view-toggle[aria-pressed='true']) {
-    background: var(--mower-primary-block, var(--mower-primary, #8b2942));
-    color: var(--mower-primary-text, #fff);
-  }
-
-  .view-toggle-island :deep(.view-toggle[aria-pressed='false']) {
-    color: var(--mower-text-muted);
   }
 }
 
@@ -3828,6 +3937,12 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
       transform 360ms cubic-bezier(0.22, 1, 0.36, 1) 80ms;
   }
 
+  .home-container--modern .log-toolbar {
+    transition:
+      opacity 260ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   .home-container--pending .log-toolbar {
     transform: translateY(6px);
   }
@@ -3836,6 +3951,16 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
   .home-container--booting :is(.log-toolbar, .log-pane) {
     transform: translateY(10px);
   }
+}
+
+.home-container--modern.home-container--cruise-quiet .log-toolbar {
+  opacity: 0;
+  transform: translateY(10px);
+  pointer-events: none;
+}
+
+.home-container--modern.home-container--cruise-quiet .action-container {
+  pointer-events: none;
 }
 
 .db-admin-body {
@@ -4092,6 +4217,100 @@ html[data-window-shell-theme='dark'] .home-container {
 .log-view-actions :deep(.n-button:focus-visible)::before {
   outline: 2px solid color-mix(in srgb, var(--view-control-color) 45%, transparent) !important;
   outline-offset: -2px;
+}
+
+.home-container--modern:not(.home-container--mobile) .view-toggle-island {
+  height: 40px;
+  box-sizing: border-box;
+  gap: 3px;
+  padding: 3px;
+  border-radius: calc(10px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
+}
+
+.home-container--modern:not(.home-container--mobile) .view-toggle-island :deep(.view-toggle) {
+  width: 34px;
+  height: 34px;
+  min-width: 34px;
+  min-height: 34px;
+  border-radius: calc(7px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
+  background: transparent;
+  transition:
+    background-color var(--log-feedback-time) var(--log-feedback-ease),
+    color var(--log-feedback-time) var(--log-feedback-ease);
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .view-toggle-island
+  :deep(.view-toggle)::before {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .view-toggle-island
+  :deep(.view-toggle[aria-pressed='false']) {
+  --view-toggle-ink: var(--mower-text-muted);
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .view-toggle-island
+  :deep(.view-toggle[aria-pressed='true']) {
+  --view-toggle-ink: var(--mower-primary-text, var(--mower-primary, #8b2942));
+  background: var(
+    --mower-primary-block,
+    color-mix(in srgb, var(--mower-primary, #8b2942) 14%, transparent)
+  );
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .view-toggle-island
+  :deep(.view-toggle[aria-pressed='true']:is(:hover, :active)) {
+  background: var(
+    --mower-primary-block,
+    color-mix(in srgb, var(--mower-primary, #8b2942) 14%, transparent)
+  );
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .home-container--modern:not(.home-container--mobile)
+    .view-toggle-island
+    :deep(.view-toggle[aria-pressed='true']:hover)::before {
+    background: color-mix(in srgb, var(--mower-primary, #8b2942) 10%, transparent);
+  }
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .view-toggle-island
+  :deep(.view-toggle[aria-pressed='true']:active)::before {
+  background: color-mix(in srgb, var(--mower-primary, #8b2942) 16%, transparent);
+}
+
+.home-container--modern:not(.home-container--mobile) .log-view-controls :deep(.mode-switch-btn) {
+  width: auto;
+  height: 40px;
+  min-height: 40px;
+  padding-inline: 14px;
+  border-radius: calc(10px * var(--mower-corner-scale));
+  corner-shape: var(--mower-corner-shape);
+  --view-toggle-ink: var(--mower-text);
+  border: var(--log-hairline) solid var(--lg-btn-neutral-line);
+  background: linear-gradient(145deg, var(--lg-surface-top), var(--lg-surface-bottom));
+  box-shadow: var(--mower-shadow-1) !important;
+}
+
+.home-container--modern:not(.home-container--mobile)
+  .log-view-controls
+  :deep(.mode-switch-btn)::before {
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.home-container--modern .log-view-actions :deep(.n-button)::before {
+  border-radius: 8px;
 }
 
 .execution-control :deep(.n-button--primary-type) {

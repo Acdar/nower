@@ -180,9 +180,12 @@ const dailyState = (state) =>
 }
 
 .daily-status__item {
-  --lg-btn-label: var(--lg-btn-neutral-label);
-  --lg-btn-line: var(--lg-btn-neutral-line);
-  --lg-btn-bg: var(--lg-btn-neutral-bg);
+  --lg-btn-label: var(--lg-btn-neutral-label, var(--mower-text));
+  --lg-btn-line: var(--lg-btn-neutral-line, var(--mower-border));
+  --lg-btn-bg: var(
+    --lg-btn-neutral-bg,
+    linear-gradient(145deg, var(--mower-surface), var(--mower-control-surface))
+  );
   position: relative;
   display: inline-flex;
   align-items: center;
@@ -192,26 +195,39 @@ const dailyState = (state) =>
   max-width: 100%;
   flex-shrink: 0;
   padding: 2px 9px 2px 6px;
-  border: var(--log-hairline) solid var(--lg-btn-line);
+  border: var(--log-hairline, 1px) solid var(--lg-btn-line);
   border-radius: 999px;
   color: var(--lg-btn-label);
-  background-image: var(--lg-btn-sheen), var(--lg-btn-bg);
+  background-image:
+    var(--lg-btn-sheen, linear-gradient(transparent, transparent)), var(--lg-btn-bg);
   backdrop-filter: blur(20px) saturate(1.1);
   -webkit-backdrop-filter: blur(20px) saturate(1.1);
-  box-shadow: var(--lg-btn-shadow);
+  box-shadow: var(--lg-btn-shadow, none);
   white-space: nowrap;
 }
 
 .daily-status__item--done {
-  --lg-btn-label: var(--lg-btn-primary-label);
-  --lg-btn-line: var(--lg-btn-primary-line);
-  --lg-btn-bg: var(--lg-btn-primary-bg);
+  --lg-btn-label: var(--lg-btn-primary-label, var(--mower-success-text, var(--mower-success)));
+  --lg-btn-line: var(
+    --lg-btn-primary-line,
+    color-mix(in srgb, var(--mower-success) 32%, var(--mower-border))
+  );
+  --lg-btn-bg: var(
+    --lg-btn-primary-bg,
+    linear-gradient(145deg, var(--mower-success-block), var(--mower-success-block))
+  );
 }
 
 .daily-status__item--attempted {
-  --lg-btn-label: var(--lg-btn-warning-label);
-  --lg-btn-line: var(--lg-btn-warning-line);
-  --lg-btn-bg: var(--lg-btn-warning-bg);
+  --lg-btn-label: var(--lg-btn-warning-label, var(--mower-warning-text, var(--mower-warning)));
+  --lg-btn-line: var(
+    --lg-btn-warning-line,
+    color-mix(in srgb, var(--mower-warning) 34%, var(--mower-border))
+  );
+  --lg-btn-bg: var(
+    --lg-btn-warning-bg,
+    linear-gradient(145deg, var(--mower-warning-block), var(--mower-warning-block))
+  );
 }
 
 .daily-status__item--pending,

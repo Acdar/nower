@@ -8,6 +8,7 @@ import LogConsoleView from './LogConsoleView.vue'
 
 vi.mock('vue', async (original) => ({
   ...(await original()),
+  Transition: (_, { slots }) => slots.default?.(),
   useSSRContext: () => ({ modules: new Set() })
 }))
 
@@ -51,7 +52,7 @@ function createNode(tag = 'root') {
 
 const renderer = createRenderer({
   createElement: (tag) => createNode(tag),
-  createText: (text) => createNode('#text'),
+  createText: (text) => ({ ...createNode('#text'), text }),
   createComment: () => createNode('#comment'),
   insert(child, parent, anchor = null) {
     if (child.parent) child.parent.children.splice(child.parent.children.indexOf(child), 1)
@@ -136,14 +137,23 @@ describe('LogConsoleView', () => {
         }
       ],
       planCondition: ['线索交流', '但书心情'],
-      dailyItems: [{ key: 'report', label: '读取基报', done: true }],
+      dailyItems: [
+        { id: 'report', title: '读取基报', state: 'done' },
+        { id: 'skland', title: '森空岛', state: 'attempted' },
+        { id: 'rewards', title: '领取奖励', state: 'pending' }
+      ],
       dailyGameDay: '2026-12-10',
       showDailyTasks: true,
       logDate: '2026-12-10',
       scPreview: true,
       scBlob: 'blob:sc',
       running: true,
+      workerStatus: '',
       mobile: false,
+      concise: false,
+      rightSideRoomOrder: ['recycle', 'contact', 'train'],
+      roomOperators: {},
+      cruiseQuiet: false,
       expanded: false,
       activeTab: 'timeline',
       selectedRoom: null,
@@ -165,11 +175,34 @@ describe('LogConsoleView', () => {
             'onUpdate:expanded': (v) => (state.expanded = v),
             'onUpdate:activeTab': (v) => (state.activeTab = v),
             'onUpdate:selectedRoom': (v) => (state.selectedRoom = v),
-            'onUpdate:noiseReduction': (v) => (state.noiseReduction = v)
+            'onUpdate:noiseReduction': (v) => (state.noiseReduction = v),
+            'onUpdate:popoverOpen': () => {}
           }
         )
     })
 
+    app.component('n-icon', {
+      props: ['size', 'component'],
+      setup:
+        (props, { slots }) =>
+        () =>
+          h('span', { class: 'n-icon' }, slots.default?.())
+    })
+    app.component('n-popover', {
+      props: ['trigger', 'placement', 'showArrow'],
+      setup:
+        (_, { slots }) =>
+        () =>
+          h('div', { class: 'n-popover' }, [slots.trigger?.(), slots.default?.()])
+    })
+    app.component('WarningIcon', { setup: () => () => h('span') })
+    app.component('ChevronForwardIcon', { setup: () => () => h('span') })
+    app.component('ArrowBackIcon', { setup: () => () => h('span') })
+    app.component('CloseIcon', { setup: () => () => h('span') })
+    app.component('SearchIcon', { setup: () => () => h('span') })
+    app.component('SparklesIcon', { setup: () => () => h('span') })
+    app.component('TimeIcon', { setup: () => () => h('span') })
+    app.component('ChevronDownIcon', { setup: () => () => h('span') })
     app.component('LogBaseMap', {
       ...LogBaseMap,
       ssrRender: undefined,
@@ -189,11 +222,11 @@ describe('LogConsoleView', () => {
       setup: () => () => h('span')
     })
     app.component('LogItemToken', {
-      props: ['name', 'count'],
+      props: ['token', 'muteExperience'],
       setup: () => () => h('span')
     })
     app.component('LogStage', {
-      props: ['code', 'name'],
+      props: ['code', 'drops'],
       setup: () => () => h('span')
     })
     app.component('ScreenshotPreviewImage', {
@@ -224,11 +257,23 @@ describe('LogConsoleView', () => {
     return { root, state, nodes, findByClass }
   }
 
-  it('shows Cruise HUD by default and opens Console filtered to a warning room when warning pill is clicked', async () => {
+  it('shows Cruise HUD by default with colored daily status dots and opens Console filtered to a warning room when warning pill is clicked', async () => {
     const { state, nodes, findByClass } = mountConsole()
     expect(findByClass('cruise-hud')).toBeTruthy()
     expect(findByClass('console-panel')).toBeUndefined()
     expect(textContent(findByClass('cruise-ring-text'))).toBe('14:00')
+
+    const dailyDots = nodes().filter((n) =>
+      String(n.props.class ?? '')
+        .split(' ')
+        .includes('daily-dot')
+    )
+    expect(dailyDots.map((d) => d.props.class)).toEqual([
+      'daily-dot daily-dot--done',
+      'daily-dot daily-dot--attempted',
+      'daily-dot daily-dot--pending'
+    ])
+    expect(textContent(findByClass('cruise-top-right'))).toContain('今日 1/3')
 
     const warnBtn = findByClass('cruise-pill--warn')
     warnBtn.props.onClick()
@@ -237,15 +282,23 @@ describe('LogConsoleView', () => {
     expect(state.expanded).toBe(true)
     expect(state.selectedRoom).toBe('room_1_1')
     expect(findByClass('console-panel')).toBeTruthy()
-    expect(nodes().filter((n) => String(n.props.class ?? '').includes('room-tile'))).toHaveLength(
-      17
-    )
+    const roomTiles = nodes().filter((n) => String(n.props.class ?? '').includes('room-tile'))
+    expect(roomTiles).toHaveLength(19)
+    expect(
+      roomTiles
+        .filter((n) => ['会客', '加工', '回收', '办公', '训练'].includes(textContent(n)))
+        .map((n) => textContent(n))
+    ).toEqual(['会客', '加工', '回收', '办公', '训练'])
   })
 
-  it('folds fast calculations and lets folded pills expand or unfilter by room', async () => {
+  it('folds fast calculations cleanly along the timeline rail and lets folded pills expand or unfilter by room', async () => {
     const { state, nodes, findByClass } = mountConsole({ expanded: true })
+    expect(textContent(findByClass('timeline-scroll'))).toContain('过去 · 已发生')
+    expect(textContent(findByClass('timeline-scroll'))).toContain('未来 · 即将执行')
+    expect(findByClass('future-task-row--next')).toBeTruthy()
+
     const foldBtn = findByClass('folded-calc-pill')
-    expect(textContent(foldBtn)).toContain('已折叠 2 条快速心情推算')
+    expect(textContent(foldBtn)).toContain('心情推算 ×2')
     expect(findByClass('folded-calc-details')).toBeUndefined()
 
     foldBtn.props.onClick()
@@ -277,5 +330,290 @@ describe('LogConsoleView', () => {
     expect(state.selectedRoom).toBe('room_1_1')
     expect(state.activeTab).toBe('timeline')
     expect(findByClass('mobile-room-chips')).toBeTruthy()
+  })
+
+  it('renders forecast header once and toggles its room roster cleanly', async () => {
+    const { findByClass, nodes } = mountConsole({
+      expanded: true,
+      operatorNames: ['重岳'],
+      logLines: [
+        {
+          id: 50,
+          at: 5000,
+          t: '2026-12-10 10:15:28',
+          level: 'INFO',
+          msg: '当前没有可用空床，已生成宿舍调整任务',
+          text: '2026-12-10 10:15:28 INFO 当前没有可用空床，已生成宿舍调整任务',
+          task: {
+            title: '重岳休息',
+            header:
+              '当前没有可用空床，已生成宿舍调整任务「重岳休息」，执行时间 2026-12-10 10:15:25.937852',
+            rooms: [{ id: 'dormitory_4', label: '宿舍4', agents: ['Current', '重岳'] }],
+            targets: [],
+            backups: [],
+            actions: []
+          }
+        }
+      ]
+    })
+
+    const forecastBlock = findByClass('forecast-block')
+    expect(forecastBlock).toBeTruthy()
+    expect(textContent(forecastBlock).match(/已生成宿舍调整任务/g)).toHaveLength(1)
+    expect(textContent(forecastBlock)).not.toContain('.937852')
+    expect(findByClass('forecast-rooms')).toBeTruthy()
+    expect(nodes().find((n) => n.props['data-op'] === 'Current').text).toBe('')
+
+    const toggleBtn = findByClass('forecast-toggle')
+    toggleBtn.props.onClick()
+    await nextTick()
+    expect(findByClass('forecast-rooms')).toBeUndefined()
+  })
+
+  it('displays live roster badge, subsystem group dividers, folded scenes, repeat badges, and operation detail toggles', async () => {
+    const { findByClass, nodes } = mountConsole({
+      expanded: true,
+      roomOperators: { room_1_1: ['但书', '龙舌兰'] },
+      logLines: [
+        {
+          id: 1,
+          at: 1000,
+          t: '2026-12-10 14:13:02',
+          level: 'INFO',
+          group: 'clue',
+          msg: 'Scene 205: 基建放大查看',
+          text: '2026-12-10 14:13:02 INFO Scene 205: 基建放大查看'
+        },
+        {
+          id: 2,
+          at: 2000,
+          t: '2026-12-10 14:13:06',
+          level: 'INFO',
+          group: 'clue',
+          msg: 'Scene 203: 线索主界面',
+          text: '2026-12-10 14:13:06 INFO Scene 203: 线索主界面'
+        },
+        {
+          id: 3,
+          at: 3000,
+          t: '2026-12-10 14:13:08',
+          level: 'INFO',
+          group: 'clue',
+          msg: '检测到产物收取提示，等待消失',
+          text: '2026-12-10 14:13:08 INFO 检测到产物收取提示，等待消失'
+        },
+        {
+          id: 4,
+          at: 4000,
+          t: '2026-12-10 14:13:09',
+          level: 'INFO',
+          group: 'clue',
+          msg: '检测到产物收取提示，等待消失',
+          text: '2026-12-10 14:13:09 INFO 检测到产物收取提示，等待消失'
+        },
+        {
+          id: 5,
+          at: 5000,
+          t: '2026-12-10 14:13:15',
+          level: 'INFO',
+          msg: '基建调度：正在推算干员工作或休息时的心情变化',
+          text: '2026-12-10 14:13:15 INFO 基建调度：正在推算干员工作或休息时的心情变化',
+          event: {
+            type: 'mood-calculation',
+            id: 'op1',
+            label: '基建调度',
+            phase: 'started',
+            anchor: true,
+            summary: '基建调度：正在推算干员工作或休息时的心情变化'
+          }
+        },
+        {
+          id: 6,
+          at: 6000,
+          t: '2026-12-10 14:13:15',
+          level: 'INFO',
+          msg: '推算心情和变化速度',
+          text: '2026-12-10 14:13:15 INFO 推算心情和变化速度',
+          parent: { type: 'mood-calculation', id: 'op1' }
+        },
+        {
+          id: 7,
+          at: 7000,
+          t: '2026-12-10 14:13:17',
+          level: 'INFO',
+          msg: '基建调度：心情推算完成，耗时 2.000 秒',
+          text: '2026-12-10 14:13:17 INFO 基建调度：心情推算完成，耗时 2.000 秒',
+          parent: { type: 'mood-calculation', id: 'op1' },
+          event: {
+            type: 'mood-calculation',
+            id: 'op1',
+            label: '基建调度',
+            phase: 'completed',
+            anchor: false,
+            summary: '基建调度：心情推算完成，耗时 2.000 秒'
+          }
+        }
+      ]
+    })
+
+    expect(textContent(findByClass('roster-source-pill'))).toBe('实时驻员')
+    expect(textContent(findByClass('timeline-group-label'))).toBe('线索')
+    expect(textContent(findByClass('folded-calc-pill'))).toContain('界面跳转 ×2 · 线索主界面')
+    expect(textContent(findByClass('repeat-count-badge')).trim()).toBe('×2')
+
+    const detailToggle = findByClass('entry-detail-toggle')
+    expect(detailToggle).toBeTruthy()
+    expect(nodes().some((n) => textContent(n).includes('推算心情和变化速度'))).toBe(false)
+
+    detailToggle.props.onClick()
+    await nextTick()
+    expect(nodes().some((n) => textContent(n).includes('推算心情和变化速度'))).toBe(true)
+  })
+
+  it('renders every stationed operator across all zones without slice caps and moves due countdown to tile header', async () => {
+    const centralOps = ['夕', '令', '重岳', '黍', '余']
+    const dorm1Ops = ['玛恩纳', '澄闪', '鸿雪', '维什戴尔', '逻各斯']
+    const b101Ops = ['能天使', '拉普兰德', '德克萨斯']
+
+    const { state, nodes } = mountConsole({
+      expanded: true,
+      mobile: false,
+      logLines: [],
+      taskList: [
+        {
+          time: '2026-12-10T10:00:00',
+          type: 'run_order',
+          display_name: '跑单',
+          plan: { room_1_1: b101Ops }
+        }
+      ],
+      roomOperators: {
+        room_1_1: b101Ops,
+        room_1_2: ['砾', '槐琥', '泡泡'],
+        central: centralOps,
+        dormitory_1: dorm1Ops
+      }
+    })
+
+    const tileByCode = (code) =>
+      nodes().find(
+        (n) =>
+          String(n.props.class ?? '')
+            .split(' ')
+            .includes('room-tile') &&
+          collectNodes(n).some(
+            (child) =>
+              String(child.props.class ?? '')
+                .split(' ')
+                .includes('room-code') && textContent(child).trim() === code
+          )
+      )
+
+    const avatarNamesIn = (rootNode) =>
+      collectNodes(rootNode)
+        .filter((n) => n.props['data-op'])
+        .map((n) => n.props['data-op'])
+
+    const findChildByClass = (rootNode, cls) =>
+      collectNodes(rootNode).find((n) =>
+        String(n.props.class ?? '')
+          .split(' ')
+          .includes(cls)
+      )
+
+    expect(avatarNamesIn(tileByCode('中枢'))).toEqual(centralOps)
+    expect(avatarNamesIn(tileByCode('宿舍1'))).toEqual(dorm1Ops)
+
+    const b101 = tileByCode('B101')
+    expect(avatarNamesIn(b101)).toEqual(b101Ops)
+    expect(avatarNamesIn(findChildByClass(b101, 'room-bottom'))).toEqual(b101Ops)
+    expect(
+      textContent(findChildByClass(findChildByClass(b101, 'room-top'), 'room-next-chip')).trim()
+    ).toBe('即将')
+
+    const b102 = tileByCode('B102')
+    expect(textContent(findChildByClass(b102, 'room-kind')).trim()).toBe('制造')
+
+    state.mobile = true
+    await nextTick()
+    expect(avatarNamesIn(tileByCode('中枢'))).toEqual(centralOps)
+    expect(avatarNamesIn(tileByCode('宿舍1'))).toEqual(dorm1Ops)
+    expect(avatarNamesIn(tileByCode('B101'))).toEqual(b101Ops)
+  })
+
+  it('shows lock-screen server clock, standby state when idle, and larger countdown when active', async () => {
+    vi.setSystemTime(new Date('2026-12-10T10:00:00Z'))
+    const { state, findByClass } = mountConsole({
+      running: false,
+      logIdle: true,
+      logLines: [],
+      taskList: []
+    })
+
+    expect(findByClass('cruise-lockscreen--idle')).toBeTruthy()
+    expect(textContent(findByClass('cruise-server-hm'))).toBe('18:00')
+    expect(textContent(findByClass('cruise-standby-pill')).trim()).toBe('Mower 未开启')
+    expect(findByClass('cruise-hud')).toBeUndefined()
+    expect(findByClass('cruise-pill--primary')).toBeUndefined()
+
+    state.logIdle = false
+    state.running = true
+    state.taskList = [
+      {
+        time: '2026-12-10T18:14:00+08:00',
+        type: 'run_order',
+        display_name: '跑单',
+        plan: { room_1_1: ['能天使'] }
+      }
+    ]
+    await nextTick()
+
+    expect(findByClass('cruise-standby-pill')).toBeUndefined()
+    expect(textContent(findByClass('cruise-ring-text')).trim()).toBe('14:00')
+  })
+
+  it('docks server clock bottom-left once started, shows 工作中 when working, and prefixes cross-day tasks with 1d', async () => {
+    vi.setSystemTime(new Date(2026, 11, 10, 22, 0, 0))
+    const { state, findByClass, nodes } = mountConsole({
+      running: true,
+      workerStatus: 'working',
+      logIdle: false,
+      logLines: [],
+      taskList: [
+        {
+          time: '2026-12-11T01:30:00',
+          type: 'run_order',
+          display_name: '跑单',
+          plan: { room_1_1: ['能天使'] }
+        }
+      ]
+    })
+
+    expect(findByClass('cruise-lockscreen--idle')).toBeUndefined()
+    expect(findByClass('cruise-bottom-stack')).toBeTruthy()
+    expect(findByClass('cruise-lockscreen--docked')).toBeTruthy()
+    expect(textContent(findByClass('cruise-ring-text')).trim()).toBe('工作中')
+    expect(textContent(findByClass('cruise-task-clock')).replace(/\s+/g, ' ').trim()).toBe(
+      '1d 01:30:00'
+    )
+
+    state.expanded = true
+    await nextTick()
+    expect(
+      nodes().some(
+        (n) =>
+          String(n.props.class ?? '').includes('future-clock') &&
+          textContent(n).replace(/\s+/g, ' ').trim() === '1d 01:30'
+      )
+    ).toBe(true)
+  })
+
+  it('toggles cruise-layer--quiet class cleanly with cruiseQuiet prop', async () => {
+    const { state, findByClass } = mountConsole({ cruiseQuiet: false })
+    expect(findByClass('cruise-layer--quiet')).toBeUndefined()
+
+    state.cruiseQuiet = true
+    await nextTick()
+    expect(findByClass('cruise-layer--quiet')).toBeTruthy()
   })
 })

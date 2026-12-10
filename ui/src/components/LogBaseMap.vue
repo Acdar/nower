@@ -2,12 +2,16 @@
 import { computed } from 'vue'
 import WarningIcon from '@vicons/ionicons5/es/WarningOutline'
 import LogOperator from '@/components/LogOperator.vue'
-import { ROOM_ZONES } from '@/utils/logConsole'
+import { orderedRightRooms, ROOM_ZONES } from '@/utils/logConsole'
 
 const props = defineProps({
   rooms: { type: Object, required: true },
   selectedRoom: { type: String, default: null },
-  compact: Boolean
+  compact: Boolean,
+  rightSideRoomOrder: {
+    type: Array,
+    default: () => ['contact', 'train', 'recycle']
+  }
 })
 
 const emit = defineEmits(['select-room'])
@@ -16,7 +20,36 @@ const leftRows = computed(() =>
   ROOM_ZONES.left.map((row) => row.map((id) => props.rooms[id]).filter(Boolean))
 )
 const middleRooms = computed(() => ROOM_ZONES.middle.map((id) => props.rooms[id]).filter(Boolean))
-const rightRooms = computed(() => ROOM_ZONES.right.map((id) => props.rooms[id]).filter(Boolean))
+const rightRooms = computed(() =>
+  orderedRightRooms(props.rightSideRoomOrder)
+    .map((id) => props.rooms[id])
+    .filter(Boolean)
+)
+
+const SHORT_FACILITY_KINDS = {
+  贸易站: '贸易',
+  制造站: '制造',
+  发电站: '发电'
+}
+
+function shortFacilityKind(name) {
+  return SHORT_FACILITY_KINDS[name] ?? name
+}
+
+function compactCountdownLabel(relativeLabel) {
+  return relativeLabel === '即将执行' ? '即将' : relativeLabel
+}
+
+const hasLiveRoster = computed(() =>
+  Object.values(props.rooms).some((room) => room?.agentsSource === 'live')
+)
+
+function roomTitle(room) {
+  if (room.latestWarning) return room.latestWarning
+  const sourceLabel = room.agentsSource === 'live' ? '当前进驻' : '排班预设'
+  const roster = room.agents?.length ? room.agents.join('、') : '空闲'
+  return `${room.label} · ${sourceLabel}：${roster}`
+}
 
 function selectRoom(roomId) {
   emit('select-room', props.selectedRoom === roomId ? null : roomId)
@@ -28,6 +61,9 @@ function selectRoom(roomId) {
     <div class="base-map-header">
       <div class="base-map-title-group">
         <span class="base-map-title">基建实时态</span>
+        <span class="roster-source-pill" :class="{ 'roster-source-pill--live': hasLiveRoster }">
+          {{ hasLiveRoster ? '实时驻员' : '排班预设' }}
+        </span>
         <span class="base-map-subtitle">点击房间联动筛选右侧时间轴</span>
       </div>
       <div class="base-map-legend" aria-hidden="true">
@@ -55,29 +91,37 @@ function selectRoom(roomId) {
             ]"
             :aria-pressed="selectedRoom === room.id"
             :aria-label="`${room.label}${room.warningCount ? `，${room.warningCount}条告警` : ''}`"
-            :title="room.latestWarning || room.label"
+            :title="roomTitle(room)"
             @click="selectRoom(room.id)"
           >
             <div class="room-top">
               <span class="room-code">{{ room.code }}</span>
-              <span class="room-kind">{{ room.facilityName }}</span>
+              <span v-if="room.warningCount > 0" class="room-warn-dot" title="存在告警">
+                <WarningIcon />
+              </span>
+              <span
+                v-else-if="room.nextTask"
+                class="room-next-chip"
+                :title="
+                  room.nextTask.heading
+                    ? `${room.nextTask.relativeLabel} · ${room.nextTask.heading}`
+                    : room.nextTask.relativeLabel
+                "
+              >
+                {{ compactCountdownLabel(room.nextTask.relativeLabel) }}
+              </span>
+              <span v-else class="room-kind">{{ shortFacilityKind(room.facilityName) }}</span>
             </div>
             <div class="room-bottom">
               <div class="room-avatars">
                 <LogOperator
-                  v-for="agent in room.agents.slice(0, compact ? 2 : 3)"
+                  v-for="agent in room.agents"
                   :key="agent"
                   :name="agent"
-                  :size="compact ? 18 : 20"
+                  :size="18"
                   hide-hint
                 />
               </div>
-              <span v-if="room.warningCount > 0" class="room-warn-dot" title="存在告警">
-                <WarningIcon />
-              </span>
-              <span v-else-if="room.nextTask" class="room-next-chip">
-                {{ room.nextTask.relativeLabel }}
-              </span>
             </div>
           </button>
         </div>
@@ -96,64 +140,76 @@ function selectRoom(roomId) {
           }"
           :aria-pressed="selectedRoom === room.id"
           :aria-label="`${room.label}${room.warningCount ? `，${room.warningCount}条告警` : ''}`"
-          :title="room.latestWarning || room.label"
+          :title="roomTitle(room)"
           @click="selectRoom(room.id)"
         >
           <span class="room-code">{{ room.code }}</span>
           <div class="room-avatars">
             <LogOperator
-              v-for="agent in room.agents.slice(0, compact ? 3 : 4)"
+              v-for="agent in room.agents"
               :key="agent"
               :name="agent"
-              :size="compact ? 16 : 18"
+              :size="compact ? 17 : 18"
               hide-hint
             />
           </div>
           <span v-if="room.warningCount > 0" class="room-warn-dot" title="存在告警">
             <WarningIcon />
           </span>
-          <span v-else-if="room.nextTask" class="room-next-chip">
-            {{ room.nextTask.relativeLabel }}
+          <span
+            v-else-if="room.nextTask"
+            class="room-next-chip"
+            :title="
+              room.nextTask.heading
+                ? `${room.nextTask.relativeLabel} · ${room.nextTask.heading}`
+                : room.nextTask.relativeLabel
+            "
+          >
+            {{ compactCountdownLabel(room.nextTask.relativeLabel) }}
           </span>
         </button>
       </div>
 
-      <!-- 右侧辅助设施 -->
+      <!-- 右侧辅助设施（会客室 / 加工站 + 办公室 / 训练室 / 回收站） -->
       <div class="base-zone base-zone--right">
         <button
           v-for="room in rightRooms"
           :key="room.id"
           type="button"
-          class="room-tile room-tile--neutral"
+          class="room-tile room-tile--neutral room-tile--strip"
           :class="{
             'room-tile--active': selectedRoom === room.id,
             'room-tile--warn': room.warningCount > 0
           }"
           :aria-pressed="selectedRoom === room.id"
           :aria-label="`${room.label}${room.warningCount ? `，${room.warningCount}条告警` : ''}`"
-          :title="room.latestWarning || room.label"
+          :title="roomTitle(room)"
           @click="selectRoom(room.id)"
         >
-          <div class="room-top">
-            <span class="room-code">{{ room.code }}</span>
+          <span class="room-code">{{ room.code }}</span>
+          <div class="room-avatars">
+            <LogOperator
+              v-for="agent in room.agents"
+              :key="agent"
+              :name="agent"
+              :size="compact ? 17 : 18"
+              hide-hint
+            />
           </div>
-          <div class="room-bottom">
-            <div class="room-avatars">
-              <LogOperator
-                v-for="agent in room.agents.slice(0, 2)"
-                :key="agent"
-                :name="agent"
-                :size="compact ? 16 : 18"
-                hide-hint
-              />
-            </div>
-            <span v-if="room.warningCount > 0" class="room-warn-dot" title="存在告警">
-              <WarningIcon />
-            </span>
-            <span v-else-if="room.nextTask" class="room-next-chip">
-              {{ room.nextTask.relativeLabel }}
-            </span>
-          </div>
+          <span v-if="room.warningCount > 0" class="room-warn-dot" title="存在告警">
+            <WarningIcon />
+          </span>
+          <span
+            v-else-if="room.nextTask"
+            class="room-next-chip"
+            :title="
+              room.nextTask.heading
+                ? `${room.nextTask.relativeLabel} · ${room.nextTask.heading}`
+                : room.nextTask.relativeLabel
+            "
+          >
+            {{ compactCountdownLabel(room.nextTask.relativeLabel) }}
+          </span>
         </button>
       </div>
     </div>
@@ -162,12 +218,13 @@ function selectRoom(roomId) {
 
 <style scoped>
 .base-map {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 12px 14px;
+  padding: 10px 12px;
   border-radius: var(--mower-radius-lg, 14px);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 72%, transparent);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
   backdrop-filter: blur(18px) saturate(1.1);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   box-shadow: var(--mower-shadow-1, 0 2px 10px rgba(0, 0, 0, 0.06));
@@ -195,6 +252,23 @@ function selectRoom(roomId) {
   font-size: 13px;
   font-weight: 700;
   color: var(--mower-text);
+}
+
+.roster-source-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--mower-text) 8%, transparent);
+  color: var(--mower-text-muted);
+}
+
+.roster-source-pill--live {
+  background: var(
+    --mower-success-block,
+    color-mix(in srgb, var(--mower-success, #2d8a64) 14%, transparent)
+  );
+  color: var(--mower-success-text, var(--mower-success, #2d8a64));
 }
 
 .base-map-subtitle {
@@ -236,13 +310,27 @@ function selectRoom(roomId) {
 
 .base-map-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1.05fr) minmax(0, 0.62fr);
-  gap: 8px;
+  grid-template-columns: minmax(0, 1.52fr) minmax(0, 1.2fr) minmax(0, 0.78fr);
+  gap: 7px;
   align-items: stretch;
+}
+
+@container (max-width: 560px) {
+  .base-map-grid {
+    grid-template-columns: minmax(0, 1.32fr) minmax(0, 1fr);
+  }
+
+  .base-zone--left {
+    grid-column: 1 / -1;
+  }
 }
 
 .base-map--compact .base-map-grid {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.base-map--compact .base-zone--left {
+  grid-column: auto;
 }
 
 .base-zone--left {
@@ -254,24 +342,20 @@ function selectRoom(roomId) {
 .base-left-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 5px;
 }
 
-.base-zone--middle {
+.base-zone--middle,
+.base-zone--right {
   display: flex;
   flex-direction: column;
   gap: 5px;
 }
 
-.base-zone--right {
-  display: grid;
-  grid-template-rows: repeat(3, minmax(0, 1fr));
-  gap: 6px;
-}
-
 .base-map--compact .base-zone--right {
-  grid-template-rows: none;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(105px, 1fr));
+  gap: 6px;
 }
 
 .room-tile {
@@ -282,10 +366,10 @@ function selectRoom(roomId) {
   gap: 5px;
   min-width: 0;
   min-height: 54px;
-  padding: 6px 8px;
+  padding: 5px 6px;
   border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 78%, transparent);
-  background: color-mix(in srgb, var(--mower-surface-muted, #f6f4ef) 62%, transparent);
+  background: color-mix(in srgb, var(--mower-control-surface, #f5f2ec) 62%, transparent);
   color: var(--mower-text);
   font: inherit;
   text-align: left;
@@ -306,8 +390,8 @@ function selectRoom(roomId) {
   flex-direction: row;
   align-items: center;
   min-height: 31px;
-  padding: 4px 8px;
-  gap: 6px;
+  padding: 4px 7px;
+  gap: 5px;
 }
 
 .room-tile--info {
@@ -345,12 +429,12 @@ function selectRoom(roomId) {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
+  gap: 3px;
   min-width: 0;
 }
 
 .room-code {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 700;
   color: var(--mower-text);
   white-space: nowrap;
@@ -391,13 +475,15 @@ function selectRoom(roomId) {
 .room-avatars {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 2px;
+  line-height: 0;
   min-width: 0;
-  overflow: hidden;
 }
 
 .room-tile--strip .room-avatars {
   margin-inline-end: auto;
+  gap: 1.5px;
 }
 
 .room-warn-dot {
@@ -419,22 +505,24 @@ function selectRoom(roomId) {
 
 .room-next-chip {
   flex: none;
-  padding: 1px 5px;
+  padding: 0 4px;
   border-radius: 999px;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 10px;
+  font-size: 9.5px;
+  line-height: 15px;
+  white-space: nowrap;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
   background: color-mix(in srgb, var(--mower-text) 8%, transparent);
-  color: var(--mower-text-2);
+  color: var(--mower-text);
 }
 
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .base-map {
-  background: color-mix(in srgb, var(--mower-surface, #3b4252) 66%, transparent);
+  background: color-mix(in srgb, var(--mower-surface, #3b4252) 62%, transparent);
 }
 
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .room-tile {
-  background: color-mix(in srgb, var(--mower-surface-muted, #434c5e) 56%, transparent);
+  background: color-mix(in srgb, var(--mower-control-surface, #434c5e) 56%, transparent);
 }
 
 :is(html[data-mower-theme='dark'], html[data-window-shell-theme='dark']) .room-tile--info {
