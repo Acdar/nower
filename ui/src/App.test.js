@@ -2022,14 +2022,14 @@ describe('desktop page startup', () => {
       component.mobileMenuOpen.value = mobile
       const upcoming = await renderShell(component)
       expect(upcoming).not.toContain('sidebar-brand-resource--dated')
-      expect(upcoming).not.toContain('--resource-badge-hue:')
+      expect(upcoming).not.toContain('--resource-primary-mix:')
       expect(upcoming).toContain('活动开始：')
       state.resource.info.current_metadata = {
         activity: { name: '昨日海', time: now - 172800, endTime: now - 86400 }
       }
       const ended = await renderShell(component)
       expect(ended).not.toContain('sidebar-brand-resource--dated')
-      expect(ended).not.toContain('--resource-badge-hue:')
+      expect(ended).not.toContain('--resource-primary-mix:')
       expect(ended).toContain('当前资源中没有未结束的活动')
 
       const permanent = { name: '卫戍协议:规程', time: now - 60, endTime: 4092580799 }
@@ -2044,7 +2044,8 @@ describe('desktop page startup', () => {
         ]
       }
       const active = await renderShell(component)
-      expect(active).toContain('--resource-badge-hue:70')
+      expect(active).toContain('--resource-primary-mix:0%')
+      expect(active).toContain('--resource-warning-mix:100%')
       expect(badgeText(active, 'sidebar-brand-resource')).toBe('卫戍协议:规程#1111')
       expect(active).toContain('活动「先关闭活动」作战关闭')
       expect(active).toContain('活动「卫戍协议:规程」长期开放')
@@ -2052,13 +2053,14 @@ describe('desktop page startup', () => {
 
       state.resource.info.current_metadata = { activity: permanent, activities: [later] }
       const next = await renderShell(component)
-      expect(next).toContain('--resource-badge-hue:105')
+      expect(next).toContain('--resource-primary-mix:100%')
+      expect(next).toContain('--resource-warning-mix:100%')
       expect(next).not.toContain('先关闭活动')
 
       state.resource.info.current_metadata = { activity: permanent, activities: [] }
       const permanentOnly = await renderShell(component)
       expect(permanentOnly).not.toContain('sidebar-brand-resource--dated')
-      expect(permanentOnly).not.toContain('--resource-badge-hue:')
+      expect(permanentOnly).not.toContain('--resource-primary-mix:')
       expect(permanentOnly).toContain('活动「卫戍协议:规程」长期开放')
     }
   )

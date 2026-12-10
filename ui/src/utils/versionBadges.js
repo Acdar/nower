@@ -41,12 +41,13 @@ function timestamp(value) {
 // 已发布的资源以此时间表示长期开放，不作为实际作战关闭日期。
 const PERMANENT_ACTIVITY_END = 4092580799
 
-// 剩余时间较充裕时保持主题蓝，进入后段（45%→30%）过渡到警示黄，最后（30%→0%）加深到告警红，
-// 全程不经过绿色，并直接沿用当前明暗主题的语义色。
+// 剩余时间超过一半时保持主题蓝，进入后半程（50%→0%）从警示黄平滑渐变到告警红，
+// 不在蓝与黄的互补色弦上经过灰暗过渡区，且全程不经过绿色。
 function countdownTone(remaining) {
+  if (remaining > 0.5) return { primary: 100, warning: 100 }
   return {
-    primary: Math.round(Math.max(0, Math.min(1, (remaining - 0.3) / 0.15)) * 100),
-    warning: Math.round(Math.max(0, Math.min(1, remaining / 0.3)) * 100)
+    primary: 0,
+    warning: Math.round(Math.max(0, Math.min(1, remaining / 0.5)) * 100)
   }
 }
 

@@ -338,7 +338,7 @@ onUnmounted(() => {
     drop-shadow(0 0 14px color-mix(in srgb, var(--badge-tone) 40%, transparent));
 }
 /* 资源版本是刊头的说明行，下方一道细线表示剩余时间：整条淡轨是活动的全程，亮线从文字起点
-   铺到剩余比例处，越近末端越亮，末端一点亮芯带着淡淡的辉光，颜色在剩余时间充裕时保持主题蓝，后段经警示黄过渡到红。
+   铺到剩余比例处，越近末端越亮，末端一点亮芯带着淡淡的辉光，颜色在剩余时间超过一半时保持主题蓝，后半程由警示黄过渡到红。
    亮线出现时从文字起点生长到当前位置一次，之后保持静止。进度条不占文字的位置，名称再长也
    照常换行；无进行中的限时活动时为中性色且没有进度条。 */
 .sidebar-brand-resource {
@@ -365,11 +365,13 @@ onUnmounted(() => {
     color 0.16s ease;
 }
 .sidebar-brand-resource--dated {
-  --badge-primary: #81a1c1;
+  --badge-primary: #3d74b8;
+  --badge-warning: #d48c11;
+  --badge-error: var(--mower-error);
   --badge-alert: color-mix(
     in oklab,
-    var(--mower-warning) var(--resource-warning-mix, 100%),
-    var(--mower-error)
+    var(--badge-warning) var(--resource-warning-mix, 100%),
+    var(--badge-error)
   );
   --badge-tone: color-mix(
     in oklab,
@@ -381,10 +383,12 @@ onUnmounted(() => {
   /* 进度条画在按钮自己的层里：悬停底色之上、文字之下。 */
   isolation: isolate;
   padding-bottom: 10px;
-  color: color-mix(in srgb, var(--badge-tone) 45%, var(--mower-text-muted));
+  color: color-mix(in srgb, var(--badge-tone) 68%, var(--mower-text-muted));
 }
 :global(html[data-mower-theme='dark'] .sidebar-brand-resource--dated) {
   --badge-primary: var(--mower-primary);
+  --badge-warning: var(--mower-warning);
+  --badge-error: var(--mower-error);
   --meter-core: color-mix(in oklab, var(--badge-tone), #fff 40%);
   --meter-glow: drop-shadow(0 0 2px color-mix(in srgb, var(--badge-tone) 40%, transparent));
 }
@@ -412,7 +416,7 @@ onUnmounted(() => {
   right: 8px;
   bottom: 4px;
   left: 8px;
-  height: 1.5px;
+  height: 2px;
   border-radius: 1px;
   background: color-mix(in srgb, var(--mower-text) 7%, transparent);
   pointer-events: none;
@@ -428,8 +432,8 @@ onUnmounted(() => {
     linear-gradient(90deg, transparent calc(100% - 3px), var(--meter-core)),
     linear-gradient(
       90deg,
-      color-mix(in oklab, var(--badge-tone) 22%, transparent),
-      color-mix(in oklab, var(--badge-tone) 70%, transparent) 62%,
+      color-mix(in oklab, var(--badge-tone) 45%, transparent),
+      color-mix(in oklab, var(--badge-tone) 85%, transparent) 62%,
       var(--badge-tone)
     );
   filter: var(--meter-glow);
@@ -443,7 +447,7 @@ onUnmounted(() => {
 }
 .sidebar-brand-resource:enabled:hover {
   background: color-mix(in srgb, var(--mower-text) 6%, transparent);
-  color: color-mix(in srgb, var(--badge-tone) 45%, var(--mower-text));
+  color: color-mix(in srgb, var(--badge-tone) 78%, var(--mower-text));
 }
 .sidebar-brand-resource:enabled:active {
   background: color-mix(in srgb, var(--mower-text) 10%, transparent);

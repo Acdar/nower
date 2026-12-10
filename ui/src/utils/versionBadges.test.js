@@ -122,12 +122,12 @@ describe('installed resource badges', () => {
     expect(resourceVersionBadge(metadata, start + 5 * 86400000)).toMatchObject({
       name: '昨日海',
       state: 'active',
-      tone: { primary: 100, warning: 100 }
+      tone: { primary: 0, warning: 100 }
     })
     expect(resourceVersionBadge(metadata, end)).toMatchObject({
       name: '较晚关闭',
       state: 'active',
-      tone: { primary: 22, warning: 100 }
+      tone: { primary: 0, warning: 67 }
     })
   })
 
@@ -150,7 +150,7 @@ describe('installed resource badges', () => {
     expect(resourceVersionBadge({ activity: permanent, activities: [finite] }, now)).toMatchObject({
       name: '时间啊，向前！',
       state: 'active',
-      tone: { primary: 77, warning: 100 }
+      tone: { primary: 0, warning: 83 }
     })
   })
 
@@ -216,20 +216,24 @@ describe('installed resource badges', () => {
     expect(resourceActivityBadges({ activity, activities: [] }, start)).toEqual([])
   })
 
-  it('stays theme blue while time is plentiful, shifts through warning yellow to red, and becomes neutral when closed', () => {
+  it('stays theme blue above half time, shifts smoothly from yellow to red below half without gray, and becomes neutral when closed', () => {
     expect(resourceVersionBadge({ activity }, start)).toMatchObject({
+      state: 'active',
+      tone: { primary: 100, warning: 100 }
+    })
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.49)).toMatchObject({
       state: 'active',
       tone: { primary: 100, warning: 100 }
     })
     expect(resourceVersionBadge({ activity }, start + (end - start) * 0.5)).toMatchObject({
       state: 'active',
-      tone: { primary: 100, warning: 100 }
-    })
-    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.7)).toMatchObject({
-      state: 'active',
       tone: { primary: 0, warning: 100 }
     })
-    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.85)).toMatchObject({
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.6)).toMatchObject({
+      state: 'active',
+      tone: { primary: 0, warning: 80 }
+    })
+    expect(resourceVersionBadge({ activity }, start + (end - start) * 0.75)).toMatchObject({
       state: 'active',
       tone: { primary: 0, warning: 50 }
     })
