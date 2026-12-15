@@ -15,6 +15,8 @@ from arknights_mower.utils.device.io_budget import device_io_budget
 from arknights_mower.utils.device.screenshot import (
     MAX_COMPRESSED_BYTES,
     MAX_RAW_BYTES,
+    ADBRequestError,
+    IncompleteFrameProbe,
     capture_adb_frame,
     decode_adb_frame,
 )
@@ -184,6 +186,50 @@ class ADBCaptureTests(unittest.TestCase):
                     all(0 < timeout <= 10 for timeout in connection.timeouts)
                 )
 
+    def test_only_full_first_byte_wait_confirms_no_output(self):
+        class Stall(CaptureSocket):
+            def recv(self, size):
+                nonlocal now
+                if not self.output:
+                    now += min(self.timeouts[-1], elapsed)
+                    raise TimeoutError("timed out")
+                return super().recv(size)
+
+        for setup, budget, elapsed, sockets, expected in (
+            (0, 30, 10, [CaptureSocket(b"27"), Stall(b"")], TimeoutError),
+            (0, 30, 2, [CaptureSocket(b"27"), Stall(b"")], IncompleteFrameProbe),
+            (6, 30, 4, [CaptureSocket(b"27"), Stall(b"")], IncompleteFrameProbe),
+            (8.5, 30, 1.5, [CaptureSocket(b"27"), Stall(b"")], IncompleteFrameProbe),
+            (0, 2, 2, [CaptureSocket(b"27"), Stall(b"")], IncompleteFrameProbe),
+            (0, 30, 10, [Stall(b"")], ADBRequestError),
+            (0, 30, 10, [CaptureSocket(b"27"), Stall(b"partial")], TimeoutError),
+        ):
+            now = 0
+
+            def connect(address, timeout):
+                nonlocal now
+                if len(sockets) == 2:
+                    now += setup
+                return sockets.pop(0)
+
+            with (
+                self.subTest(
+                    setup=setup, budget=budget, elapsed=elapsed, expected=expected
+                ),
+                device_io_budget(lambda: budget - now),
+                patch(
+                    "arknights_mower.utils.device.screenshot.time.monotonic",
+                    lambda: now,
+                ),
+                patch(
+                    "arknights_mower.utils.device.screenshot.socket.create_connection",
+                    connect,
+                ),
+                self.assertRaises(expected) as error,
+            ):
+                capture_adb_frame("chosen-adb", "chosen-serial")
+            self.assertIs(type(error.exception), expected)
+
     def test_sdk_failure_prevents_frame_capture_and_closes_owned_socket(self):
         for sdk in (b"", b"unknown", b"27\nerror", b"0", b"2" * 65):
             connection = CaptureSocket(sdk)
@@ -193,13 +239,19 @@ class ADBCaptureTests(unittest.TestCase):
                     "arknights_mower.utils.device.screenshot.socket.create_connection",
                     side_effect=[connection],
                 ),
-                self.assertRaises(ValueError),
+                self.assertRaises(ADBRequestError),
             ):
                 capture_adb_frame("chosen-adb", "chosen-serial")
             self.assertTrue(connection.closed)
 
     def test_capture_rejects_native_failure_and_truncated_handshake(self):
-        for response in (b"FAIL0007offline", b"OK", b"FAILffff", b"WHAT"):
+        for response, error in (
+            (b"FAIL0007offline", ADBRequestError),
+            (b"OK", ConnectionAbortedError),
+            (b"OKAYFAIL0007off", ADBRequestError),
+            (b"FAILffff", ADBRequestError),
+            (b"WHAT", ADBRequestError),
+        ):
             connection = CaptureSocket(b"")
             connection.output = bytearray(response)
             with (
@@ -208,7 +260,7 @@ class ADBCaptureTests(unittest.TestCase):
                     "arknights_mower.utils.device.screenshot.socket.create_connection",
                     return_value=connection,
                 ),
-                self.assertRaises(ConnectionError),
+                self.assertRaises(error),
             ):
                 capture_adb_frame("chosen-adb", "chosen-serial")
             self.assertTrue(connection.closed)
@@ -229,20 +281,23 @@ class ADBCaptureTests(unittest.TestCase):
         self.assertTrue(all(connection.closed for connection in connections))
 
     def test_capture_stops_reading_at_byte_limit_and_closes_socket(self):
-        connections = [
-            CaptureSocket(b"27"),
-            CaptureSocket(b"x" * (MAX_COMPRESSED_BYTES + 2)),
-        ]
-        with (
-            patch(
-                "arknights_mower.utils.device.screenshot.socket.create_connection",
-                side_effect=connections,
-            ),
-            self.assertRaisesRegex(ValueError, "字节上限"),
-        ):
-            capture_adb_frame("chosen-adb", "chosen-serial")
-        self.assertTrue(all(connection.closed for connection in connections))
-        self.assertEqual(bytes(connections[1].output), b"x")
+        for prefix in (b"", gzip_frame(rgba_frame(modern=True))):
+            payload = prefix.ljust(MAX_COMPRESSED_BYTES + 2, b"x")
+            connections = [
+                CaptureSocket(b"27"),
+                CaptureSocket(payload),
+            ]
+            with (
+                self.subTest(has_valid_prefix=bool(prefix)),
+                patch(
+                    "arknights_mower.utils.device.screenshot.socket.create_connection",
+                    side_effect=connections,
+                ),
+                self.assertRaisesRegex(ValueError, "字节上限"),
+            ):
+                capture_adb_frame("chosen-adb", "chosen-serial")
+            self.assertTrue(all(connection.closed for connection in connections))
+            self.assertEqual(bytes(connections[1].output), b"x")
 
     def test_slow_trickle_cannot_reset_the_shared_execution_read_deadline(self):
         now = [0]
@@ -262,7 +317,7 @@ class ADBCaptureTests(unittest.TestCase):
                 "arknights_mower.utils.device.screenshot.socket.create_connection",
                 side_effect=[connection],
             ),
-            self.assertRaisesRegex(TimeoutError, "超时"),
+            self.assertRaisesRegex(ADBRequestError, "超时"),
         ):
             capture_adb_frame("chosen-adb", "chosen-serial")
         self.assertTrue(connection.closed)

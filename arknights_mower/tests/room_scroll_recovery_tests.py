@@ -1,6 +1,7 @@
 """断线弹窗或无效滚动不能把房间读取困在固定像素 while 循环中。"""
 
 import sys
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -186,6 +187,7 @@ def five_slot_room():
             Mock()
         )
         s.op_data = Mock()
+        s.op_data.mood_model.apply_dorm_readings.return_value = nullcontext()
         s.op_data.plan = {"central": [None] * 5}
         s.op_data.mood_calculation_enabled = False
         s.op_data.room_observations = {}
@@ -522,7 +524,7 @@ def test_last_second_of_full_width_bar_preserves_sample_and_bed_deadline(
     s.op_data.is_recovery_dorm.return_value = True
     s.op_data.is_dynamic_dorm_position.return_value = True
 
-    def write(name, mood, room, index, update):
+    def write(name, mood, room, index, update, *, sampled_at=None):
         if update:
             op.mood, op.time_stamp = mood, ready
         return index
@@ -836,6 +838,41 @@ def central_fourth(room_reader, frame, central_end_frames, local_ocr, monkeypatc
     )
     s.read_operator_time = BaseSchedulerSolver.read_operator_time.__get__(s)
     return s, install, upper, lower
+
+
+def test_initial_mood_reads_central_without_a_scheduled_roster(
+    central_fourth, monkeypatch
+):
+    s, _, _, _ = central_fourth
+    s.op_data.plan = {"room_1_1": [SimpleNamespace(agent="乌有")]}
+    s.op_data.run_order_rooms = {"room_1_1"}
+    s.op_data.facility_levels = {}
+    s.op_data.mood_calculation_enabled = True
+    s.defer_backup_plan_until_mood_read = True
+    # 地图上未找到进驻总览入口，沿用进房读取中枢的路径。
+    s.scene = Mock(return_value=base_schedule.Scene.INFRA_MAIN)
+    s.enter_room = Mock()
+    s.back = Mock()
+    monkeypatch.setattr(base_schedule, "save_exception", Mock())
+
+    s._read_agent_mood(rooms={"central"})
+
+    s.find.assert_any_call("infra_overview")
+    s.enter_room.assert_called_once_with("central")
+    s.back.assert_called_once()
+    rows = s._log_room_mood.call_args.args[1]
+    assert [row["agent"] for row in rows] == [
+        "薇薇安娜",
+        "焰尾",
+        "森蚺",
+        "维什戴尔",
+        "",
+    ]
+    assert rows[3]["mood"] == pytest.approx(227 * 24 / 310)
+    assert s.op_data.operators["维什戴尔"].exhaust_time == (
+        s.recog.capture_started_at + timedelta(hours=27, minutes=3)
+    )
+    assert "central" not in s.op_data.plan
 
 
 @pytest.mark.parametrize(

@@ -429,6 +429,7 @@ class Operators:
         self.idle_dorm_release_observations = None
         self.idle_dorm_search_stopped_at = None
         self.dorm_mood_estimates = {}
+        self.unverified_idle = set()
         self.recall_recovery_rates = {}
         self.emergency_reserved_agents = set()
         self.emergency_dorm_agents = set()
@@ -447,6 +448,7 @@ class Operators:
         self.facility_states = {}
         self.training_scheduling_protected = False
         self.room_observations = {}
+        self.overview_rooms = set()
         self.reserved_product_beds = {}
         self.reserved_product_replacements = set()
         self.profession_filter = set(agent_arrange_order["职介选择开关"])
@@ -2170,6 +2172,8 @@ class Operators:
         preserve_depletion_rate=False,
         *,
         group_transitions=None,
+        sampled_at=None,
+        learn_work_rate=True,
     ):
         """更新对象的详细信息，并记录到SQLite数据库
         参数:
@@ -2180,9 +2184,12 @@ class Operators:
         update_time(bool, 可选): 是否更新时间戳，默认为
         False 是否刷新时间
         preserve_depletion_rate(bool): 临时充能换位保留工作消耗速度，仍更新心情采样。
+        learn_work_rate(bool): 此次心情能否作为工作消耗速度观测的起点或终点。
 
         返回: index 如果需要读取时间 None"""
         agent = self.operators[name]
+        if current_room:
+            self.unverified_idle.discard(name)
         position_changed = (agent.current_room, agent.current_index) != (
             current_room,
             current_index,
@@ -2207,22 +2214,25 @@ class Operators:
         if update_time:
             from arknights_mower.utils.recall_estimates import observe_work_rate
 
-            learned_rate = observe_work_rate(
-                agent,
-                mood,
-                current_room,
-                current_index,
-                datetime.now(),
-                preserve=preserve_depletion_rate or mood == 0,
-            )
+            reading_time = sampled_at or datetime.now()
+            learned_rate = None
+            if learn_work_rate:
+                learned_rate = observe_work_rate(
+                    agent,
+                    mood,
+                    current_room,
+                    current_index,
+                    reading_time,
+                    preserve=preserve_depletion_rate or mood == 0,
+                )
             agent.mood_is_prediction = False
             agent.work_rate_sample_eligible = (
-                not preserve_depletion_rate and 0 < mood < 24
+                learn_work_rate and not preserve_depletion_rate and 0 < mood < 24
             )
             if learned_rate is not None:
                 agent.depletion_rate = learned_rate
                 logger.debug(f"更新 {agent.name} 心情掉率为：{agent.depletion_rate}")
-            agent.time_stamp = datetime.now()
+            agent.time_stamp = reading_time
         elif position_changed:
             agent.work_rate_sample_eligible = False
         from_dorm = agent.current_room.startswith("dorm")
@@ -2253,7 +2263,7 @@ class Operators:
                 agent.depletion_rate = 0
             self.mood_model.move(name, current_room, current_index)
             if update_time:
-                self.mood_model.observe(name, mood)
+                self.mood_model.observe(name, mood, sampled_at)
         if returned_to_post and not to_dorm and not preserve_depletion_rate:
             # 实际回班结束本人的本轮恢复；临时换组后离岗不能重新加入旧等待。
             for group, names in self.group_recovery_full_members.items():

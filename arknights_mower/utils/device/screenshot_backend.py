@@ -57,7 +57,9 @@ def screenshot_alternatives(profile, host):
 
 
 class FrameSizeMismatch(ValueError):
-    pass
+    def __init__(self, message, *, dimensions=None):
+        super().__init__(message)
+        self.dimensions = dimensions
 
 
 def validate_frame(frame):
@@ -71,7 +73,8 @@ def validate_frame(frame):
         raise ValueError("截图后端未返回有效的 uint8 RGB 实际帧")
     if frame.shape != (1080, 1920, 3):
         raise FrameSizeMismatch(
-            f"截图实际帧尺寸为 {frame.shape[1]}×{frame.shape[0]}，必须为横屏 1920×1080"
+            f"截图实际帧尺寸为 {frame.shape[1]}×{frame.shape[0]}，必须为横屏 1920×1080",
+            dimensions=(frame.shape[1], frame.shape[0]),
         )
     # A successful, correctly sized black frame is legitimate. Pixel color alone
     # says nothing about capture health or whether the game is loading.
@@ -91,8 +94,8 @@ class ScreenshotFailure(DeviceRecoveryError):
             or getattr(cause, "code", None) == "droidcast_cleanup_failed"
             or getattr(fallback, "code", None) == "droidcast_cleanup_failed"
         )
-        # A resolution mismatch is a deterministic configuration error. It never
-        # enters the screenshot retry, transport or restart loops.
+        # Report the wrong dimensions immediately. Device recovery checks
+        # whether the bound instance continues to render an invalid frame.
         self.size_mismatch = isinstance(cause, FrameSizeMismatch) or isinstance(
             fallback, FrameSizeMismatch
         )
@@ -146,7 +149,7 @@ class ScreenshotSession:
     def capture(self, capture, rebuild, recover, standard_adb=None):
         self.rebuilt = False
         if self.degraded:
-            return self._standard_frame(standard_adb)
+            return self.standard_frame(standard_adb)
         started = time.monotonic()
         try:
             frame = validate_frame(capture())
@@ -201,7 +204,7 @@ class ScreenshotSession:
             self._raise_failure(cause)
         if self.backend != DEGRADABLE_BACKEND or standard_adb is None:
             self._raise_failure(cause)
-        return self._standard_frame(standard_adb, cause)
+        return self.standard_frame(standard_adb, cause)
 
     def _report_failure(self, stage, cause, started):
         logger.warning(
@@ -217,7 +220,7 @@ class ScreenshotSession:
             str(cause)[:1000],
         )
 
-    def _standard_frame(self, standard_adb, cause=None):
+    def standard_frame(self, standard_adb, cause=None):
         """One plain ADB screencap, recorded as this session's degradation."""
         if cause is None and self.degraded and self.failure is not None:
             cause = self.failure.cause
@@ -247,7 +250,8 @@ class ScreenshotSession:
     @staticmethod
     def _blocks_recovery(cause):
         return (
-            getattr(cause, "cleanup_failed", False)
+            (isinstance(cause, DroidCastError) and cause.budget_expired)
+            or getattr(cause, "cleanup_failed", False)
             or getattr(cause, "code", None) in BLOCKING_BACKEND_CODES
         )
 

@@ -20,7 +20,10 @@ from arknights_mower.utils.email import recruit_rarity, recruit_template, send_m
 from arknights_mower.utils.graph import SceneGraphSolver
 from arknights_mower.utils.image import cmatch, cropimg, loadres, thres2
 from arknights_mower.utils.log import log_parent_context, logger
-from arknights_mower.utils.mastery_recommendation import get_cultivate_snapshot
+from arknights_mower.utils.mastery_recommendation import (
+    get_cultivate_characters,
+    get_cultivate_snapshot,
+)
 from arknights_mower.utils.recognize import Recognizer, Scene
 from arknights_mower.utils.resource_pkg import (
     register_resource_reload,
@@ -68,6 +71,17 @@ job_list = [
     "recruit/riic_res/WARRIOR",
 ]
 result_professions = {resource.rsplit("/", 1)[1] for resource in job_list}
+
+
+def _unowned_recruit_names() -> set[str]:
+    owned = get_cultivate_characters() if config.conf.mail_enable else None
+    if not owned:
+        return set()
+    return {
+        agent["name"]
+        for char_id, agent in recruit_agent.items()
+        if char_id not in owned
+    }
 
 
 class RecruitSolver(SceneGraphSolver):
@@ -130,6 +144,7 @@ class RecruitSolver(SceneGraphSolver):
                 recruit_template.render(
                     recruit_results=recruit_results,
                     recruit_get_agent=self.result_agent,
+                    unowned_names=_unowned_recruit_names(),
                     permit_count=self.ticket_number,
                     title_text="公招汇总",
                 ),
@@ -493,8 +508,17 @@ class RecruitSolver(SceneGraphSolver):
         if not img.size:
             return None, False
         img = cv2.threshold(img, 220, 255, cv2.THRESH_BINARY)[1]
-        if not cv2.countNonZero(img):
+        columns = np.flatnonzero(img.any(axis=0))
+        if not columns.size:
             return None, False
+        # 前 500 列可容纳四个 120 像素的汉字及左侧间距。中间字被遮挡时保留后续笔画。
+        # 仅当首段连续 100 列以上的空白隔开了远处的亮区时，才排除动画亮点和信物。
+        gaps = np.flatnonzero(np.diff(columns) > 100)
+        if gaps.size:
+            right = columns[gaps[0] + 1]
+            if right >= 500:
+                img[:, right:] = 0
+
         # 只在已定位的图标框内复核。模糊图标仍可用于定位姓名，但不能排除其他职业。
         icon_score, _ = self.template_match(resource, pos)
 
@@ -596,6 +620,7 @@ class RecruitSolver(SceneGraphSolver):
             send_message(
                 recruit_rarity.render(
                     recruit_results=recruit_cal_result,
+                    unowned_names=_unowned_recruit_names(),
                     title_text="稀有tag通知",
                 ),
                 "公招出现稀有标签",

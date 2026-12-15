@@ -367,6 +367,51 @@ class DroidCastTests(unittest.TestCase):
         self.assertEqual(self.android.forwards, {})
         self.assertEqual(self.simulator.actions, [])
 
+    def test_refused_start_accepts_a_frame_when_the_next_request_connects(self):
+        self.http.failure = requests.ConnectionError("connection refused")
+
+        def retry(seconds):
+            self.clock.sleep(seconds)
+            self.http.failure = None
+
+        with patch(f"{MODULE}.budget_sleep", retry):
+            result = self.control.capture()
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(len(self.http.calls), 2)
+        self.assertEqual(
+            self.control.settings_status()["screenshot_backend"]["effective"],
+            "droidcast",
+        )
+
+    def test_cancelled_startup_retry_propagates_cancellation(self):
+        self.device.start_droidcast()
+        self.http.failure = requests.ConnectionError("connection refused")
+        with (
+            patch(f"{MODULE}.budget_sleep", side_effect=MowerExit()),
+            self.assertRaises(MowerExit),
+        ):
+            self.device.capture_frame()
+        self.assertEqual(len(self.http.calls), 1)
+
+    def test_deadline_before_http_does_not_report_a_refused_connection(self):
+        from arknights_mower.utils.device.io_budget import device_io_budget
+        from arknights_mower.utils.device.session import SessionFailure
+
+        self.device.start_droidcast()
+        session = self.control._session
+        session.begin_budget()
+        with (
+            self.assertRaises(SessionFailure),
+            device_io_budget(session.remaining),
+            patch.object(
+                self.device._droidcast,
+                "_verify_owned_mapping",
+                side_effect=lambda: self.clock.sleep(session.remaining()),
+            ),
+        ):
+            self.device.capture_frame()
+        self.assertFalse(self.http.calls)
+
     def test_http_timeout_rebuilds_once_and_keeps_selected_backend(self):
         self.http.failure = requests.ReadTimeout("read stalled")
         with patch.object(
@@ -684,7 +729,7 @@ class DroidCastTests(unittest.TestCase):
 
         def shared_recovery(*args, **kwargs):
             events.append("shared")
-            self.assertFalse(failure.stop_requested)
+            self.assertEqual(self.control._session.restart_state.phase, "checking")
             self.assertTrue(helper._remote_cleanup_pending)
             self.assertEqual(kwargs["timeout"], 12)
             self.clock.sleep(1)
@@ -696,7 +741,7 @@ class DroidCastTests(unittest.TestCase):
         def reconnect():
             events.append("reconnect")
             self.assertTrue(helper._remote_cleanup_pending)
-            self.assertFalse(failure.stop_requested)
+            self.assertEqual(self.control._session.restart_state.phase, "checking")
             self.clock.sleep(4)
             self.android.transport_error = None
             self.adb.rows = [("USB-A", "device")]
@@ -712,7 +757,7 @@ class DroidCastTests(unittest.TestCase):
 
         stop, start = self.simulator.stop, self.simulator.start
 
-        def stopping(profile, timeout):
+        def stopping(profile, timeout, *, on_request=None):
             self.assertFalse(helper._remote_cleanup_pending)
             self.assertIsNone(helper.port)
             self.assertEqual(self.android.remote, {456: "foreign-process"})
@@ -722,7 +767,7 @@ class DroidCastTests(unittest.TestCase):
             self.assertEqual(self.http.closed, 1)
             self.assertEqual(session.remaining(), 4)
             events.append("stop")
-            return stop(profile, timeout)
+            return stop(profile, timeout, on_request=on_request)
 
         def starting(profile, timeout):
             events.append("start")
@@ -761,7 +806,7 @@ class DroidCastTests(unittest.TestCase):
             events,
             ["shared", "reconnect", "cleanup", "stop", "start", "rebind", "probe"],
         )
-        self.assertIsNone(self.control._ui_unresponsive_failure)
+        self.assertIsNone(self.control._restart_failure)
         self.assertEqual(self.control._bound_adb_generation, 1)
 
     def test_ui_recovery_retains_offline_cleanup_across_recovery_budgets(self):
@@ -783,10 +828,9 @@ class DroidCastTests(unittest.TestCase):
             self.assertEqual(recovered.error.code, "close_failed")
             self.assertIs(self.control._device, self.device)
             self.assertIs(self.control._cleanup_device, self.device)
-            self.assertIs(self.control._ui_unresponsive_failure, failure)
+            self.assertIs(self.control._restart_failure, failure)
             self.assertTrue(helper._remote_cleanup_pending)
-            self.assertFalse(failure.stop_requested)
-            self.assertFalse(failure.start_requested)
+            self.assertEqual(self.control._session.restart_state.phase, "checking")
 
         self.assertEqual(self.adb.actions, ["USB-A", "USB-A"])
         self.assertEqual(self.simulator.actions, [])
@@ -816,9 +860,9 @@ class DroidCastTests(unittest.TestCase):
         self.assertEqual(self.adb.actions, ["USB-A"])
         self.assertEqual(self.simulator.actions, [])
         self.assertIs(self.control._cleanup_device, self.device)
-        self.assertIs(self.control._ui_unresponsive_failure, failure)
+        self.assertIs(self.control._restart_failure, failure)
         self.assertTrue(helper._remote_cleanup_pending)
-        self.assertFalse(failure.stop_requested)
+        self.assertEqual(self.control._session.restart_state.phase, "checking")
         self.control._adapter.rebind.assert_not_called()
 
     def test_ui_cleanup_reconnect_expiration_never_restarts_or_replaces(self):
@@ -845,9 +889,9 @@ class DroidCastTests(unittest.TestCase):
         self.assertEqual(self.simulator.actions, [])
         self.assertIs(self.control._device, self.device)
         self.assertIs(self.control._cleanup_device, self.device)
-        self.assertIs(self.control._ui_unresponsive_failure, failure)
+        self.assertIs(self.control._restart_failure, failure)
         self.assertTrue(helper._remote_cleanup_pending)
-        self.assertFalse(failure.stop_requested)
+        self.assertEqual(self.control._session.restart_state.phase, "checking")
         self.control._adapter.rebind.assert_not_called()
 
     def test_idle_stop_releases_helpers_before_transport_goes_offline(self):

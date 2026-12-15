@@ -354,6 +354,130 @@ def test_multi_source_ordinary_read_tracks_measured_recipient(
     assert results == [("芬", -4, -4.55), ("香草", -4.55, -4)]
 
 
+@pytest.fixture
+def changed_dorm_reader(dorm_solver, five_slot_room, monkeypatch):
+    from arknights_mower.utils.operators import Operator
+
+    room = dorm_recovery_tests.ROOM
+    old_names = ["杜林", "车尔尼", "爱丽丝", "岳羽由加莉"]
+    for op in dorm_solver.op_data.operators.values():
+        if op.current_room == room:
+            op.current_room, op.current_index = "", -1
+    data = enable(dorm_solver, monkeypatch)
+    for index, name in enumerate(old_names):
+        if name not in data.operators:
+            data.add(Operator(name, ""))
+        op = data.operators[name]
+        op.current_room, op.current_index = room, index
+        data.mood_model.observe(name, 24, NOW)
+    sync_model(data, NOW)
+    reader, _, _, names, _ = five_slot_room(False, empty=(4,))
+    names[:] = ["杜林", "聆音", "黑键", "岳羽由加莉", ""]
+    reader.op_data = data
+    reader.detect_room.return_value = room
+    reader.sleep = lambda _: reader.recog.update()
+
+    monkeypatch.setattr(calculated_mood, "datetime", datetime)
+    data.mood_model.at = datetime.now()
+    return reader, room, old_names, names
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_dorm_read_calculates_only_observed_rosters(
+    changed_dorm_reader, monkeypatch, interrupt, caplog
+):
+    reader, room, old_names, names = changed_dorm_reader
+    data = reader.op_data
+
+    def read_mood(image):
+        if interrupt and image[0, 0] == 14:
+            raise RuntimeError("宿舍读房中断")
+        return 19 if image[0, 0] == 13 else 24
+
+    reader.read_accurate_mood = read_mood
+    save = MagicMock()
+    monkeypatch.setattr("arknights_mower.solvers.record.save_agent_action", save)
+    seen = []
+    rates = calculated_mood.shared_rates
+
+    def record(payload):
+        seen.append(payload["rooms"][room]["roster"].copy())
+        return rates(payload)
+
+    monkeypatch.setattr(calculated_mood, "shared_rates", record)
+    if interrupt:
+        with pytest.raises(RuntimeError, match="宿舍读房中断"):
+            reader.get_agent_from_room(room)
+        assert data.get_current_room(room, True) == [*old_names, ""]
+        assert data.mood_model.rooms[room]["roster"] == old_names
+        save.assert_not_called()
+        interrupt = False
+
+    rows = reader.get_agent_from_room(room)
+    assert [row["agent"] for row in rows] == names
+    assert data.calculated_mood_rate("黑键") is not None
+    assert names[:-1] in seen
+    assert all(roster in (old_names, names[:-1]) for roster in seen), seen
+    assert "黑键的单回来源尚未确定" not in caplog.text
+    stamp = data.mood_model.observed["黑键"]
+    assert data.operators["黑键"].time_stamp == stamp
+    stored = next(call for call in save.call_args_list if call.args[0] == "黑键")
+    assert stored.kwargs["current_time"] == stamp
+
+
+@pytest.mark.parametrize("stop_at", ["before_write", "after_sqlite"])
+def test_dorm_read_stop_keeps_sqlite_and_model_together(
+    changed_dorm_reader, income_db, monkeypatch, stop_at
+):
+    from arknights_mower.solvers import record
+    from arknights_mower.utils.csleep import MowerExit, cancellation_scope
+
+    reader, room, old_names, names = changed_dorm_reader
+    data = reader.op_data
+    stopped = threading.Event()
+
+    def read_mood(image):
+        if stop_at == "before_write" and image[0, 0] == 14:
+            stopped.set()
+        return 19 if image[0, 0] == 13 else 24
+
+    reader.read_accurate_mood = read_mood
+    save = record.save_agent_action
+
+    def save_and_stop(name, *args, **kwargs):
+        save(name, *args, **kwargs)
+        if stop_at == "after_sqlite" and name == "黑键":
+            stopped.set()
+
+    monkeypatch.setattr(record, "save_agent_action", save_and_stop)
+    with cancellation_scope(stopped.is_set), pytest.raises(MowerExit):
+        reader.get_agent_from_room(room)
+
+    rows = record._fetchall(
+        'SELECT name, current_index, mood, "current_time" FROM agent_action ORDER BY rowid'
+    )
+    if stop_at == "before_write":
+        assert rows == []
+        assert data.get_current_room(room, True) == [*old_names, ""]
+        assert data.mood_model.rooms[room]["roster"] == old_names
+        return
+
+    assert [name for name, *_ in rows] == names[:-1]
+    assert data.get_current_room(room, True) == names
+    assert data.mood_model.rooms[room]["roster"] == names[:-1]
+    assert rows[2][2] == 19
+    assert 19 <= data.mood_model.moods["黑键"] < 24
+    for index, (name, bed, mood, stamp) in enumerate(rows):
+        op = data.operators[name]
+        assert data.mood_model.positions[name] == (room, index)
+        assert (op.current_room, op.current_index, op.mood) == (room, bed, mood)
+        assert (
+            data.mood_model.observed[name]
+            == op.time_stamp
+            == datetime.fromisoformat(stamp)
+        )
+
+
 def test_new_room_read_overrides_a_cached_recipient_after_promotion(
     solver, monkeypatch
 ):
@@ -1027,7 +1151,7 @@ def test_initial_cards_seed_multiple_pages_without_overwriting_actual_room_mood(
     for method in (
         "enter_room",
         "turn_on_room_detail",
-        "tap",
+        "clear_agent_selection",
         "swipe_left",
         "switch_arrange_order",
         "agent_station_filter",
@@ -1604,6 +1728,69 @@ def mood_timing_details(caplog):
         and not hasattr(record, "log_event")
         and record.levelno == logging.INFO
     ]
+
+
+def test_dorm_forecasts_report_each_warning_once_per_calculation_batch(
+    caplog, monkeypatch
+):
+    monkeypatch.setattr(calculated_mood, "_runtime", threading.local())
+    residents = {"流明": 24, "闪灵": 24, "断罪者": 20.20645, "槐琥": 21.36774}
+    dorm = {"roster": list(residents), "level": 5}
+    value = model(residents, {"dormitory_1": dorm})
+    solver = SimpleNamespace(op_data=SimpleNamespace(mood_calculation_enabled=True))
+
+    @calculated_mood.log_mood_calculation("普通换班规划")
+    def forecast(solver, index):
+        future = NOW + timedelta(milliseconds=index * 8)
+        assert value.value("槐琥", future) is None
+
+    @calculated_mood.log_mood_calculation("基建调度")
+    def dispatch(solver):
+        for index in range(1, 73):
+            forecast(solver, index)
+        calculated_mood.finish_mood_calculation()
+        forecast(solver, 73)
+
+    caplog.set_level(logging.INFO, logger="arknights_mower.utils.log")
+    dispatch(solver)
+
+    starts = [event for event in mood_timing_events(caplog) if event["anchor"]]
+    assert len(starts) == 2
+    warnings = [
+        record for record in caplog.records if record.levelno == logging.WARNING
+    ]
+    assert [record.getMessage() for record in warnings] == [
+        "心情演算含未量化技能：槐琥的单回来源尚未确定，可能的恢复速率不同"
+    ] * 2
+    assert [record.log_parent["id"] for record in warnings] == [
+        event["id"] for event in starts
+    ]
+    assert value.moods == residents and value.at == NOW
+
+
+def test_mood_batch_reports_only_new_reasons_when_warning_sets_overlap(caplog):
+    first = {"流明": 24, "闪灵": 24, "断罪者": 20, "槐琥": 21}
+    second = {"安赛尔": 24, "琴柳": 24, "图耶": 6}
+    rooms = {"dormitory_1": {"roster": list(first), "level": 5}}
+    solver = SimpleNamespace(op_data=SimpleNamespace(mood_calculation_enabled=True))
+
+    @calculated_mood.log_mood_calculation("基建调度")
+    def dispatch(solver):
+        model(first, rooms).advance(NOW + timedelta(seconds=1))
+        both = {**rooms, "dormitory_2": {"roster": list(second), "level": 5}}
+        value = model({**first, **second}, both)
+        value.advance(NOW + timedelta(seconds=2))
+        assert value.uncertain_recovery == {"槐琥", "图耶"}
+
+    dispatch(solver)
+    messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.WARNING
+    ]
+    assert len(messages) == 2
+    assert "槐琥" in messages[0]
+    assert "图耶" in messages[1] and "槐琥" not in messages[1]
 
 
 @pytest.mark.parametrize(

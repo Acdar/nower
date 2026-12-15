@@ -136,11 +136,10 @@ def test_creation_time_first_reported_by_recheck_rejects_later_replacement(
             session.ensure_ready()
     else:
         failure = UIUnresponsiveError()
-        session.record_ui_failure(failure)
+        session.record_restart_failure(failure)
         with pytest.raises(SessionFailure) as rejected:
-            session.restart(failure, deadline=session.begin_budget())
-        assert not failure.stop_requested
-        assert not failure.start_requested
+            session.restart(deadline=session.begin_budget())
+        assert session.restart_state.phase == "checking"
     assert rejected.value.observation.code == "binding_changed"
     assert selected.model_dump() == before
     assert session.actions == 0
@@ -382,11 +381,10 @@ def test_successful_first_capture_keeps_its_first_observed_identity(
                 session.ensure_ready(frame_probe=capture_adb.frame_size)
         else:
             failure = UIUnresponsiveError()
-            session.record_ui_failure(failure)
+            session.record_restart_failure(failure)
             with pytest.raises(SessionFailure) as rejected:
-                session.restart(failure, deadline=session.begin_budget())
-            assert not failure.stop_requested
-            assert not failure.start_requested
+                session.restart(deadline=session.begin_budget())
+            assert session.restart_state.phase == "checking"
         if operation != "recover":
             assert rejected.value.observation.code == "binding_changed"
     assert conf.model_dump() == before
@@ -792,6 +790,8 @@ def test_ui_restart_retains_permission_when_first_creation_time_is_added(
     def run(argv, **kwargs):
         if argv[1] == "api":
             starting = argv[-1] == "launch_player"
+            if not starting:
+                kwargs["on_spawn"]()
             state["running"] = starting
             state["launches" if starting else "shutdowns"] += 1
             if creation_phase == "stop_confirmation":
@@ -819,14 +819,15 @@ def test_ui_restart_retains_permission_when_first_creation_time_is_added(
     session.bind(profile(manager))
     session.ensure_ready()
     failure = UIUnresponsiveError()
-    session.record_ui_failure(failure)
+    session.record_restart_failure(failure)
     if creation_phase == "inspection":
         state["created"] = 111
     with pytest.raises(SessionFailure):
-        session.restart(failure, deadline=session.begin_budget())
-    assert failure.stop_requested
-    assert failure.start_requested == (creation_phase == "stop_confirmation")
-    ready = session.restart(failure, deadline=session.begin_budget())
+        session.restart(deadline=session.begin_budget())
+    assert session.restart_state.phase == (
+        "starting" if creation_phase == "stop_confirmation" else "checking"
+    )
+    ready = session.restart(deadline=session.begin_budget())
     assert ready.serial == serial
     assert state["shutdowns"] == 1
     assert state["launches"] == 1
@@ -855,14 +856,13 @@ def test_ui_restart_retains_identity_first_observed_during_timed_out_inspection(
     assert session.profile.mumu_created_timestamp == ""
     run.created, run.failures = 111, 1
     failure = UIUnresponsiveError()
-    session.record_ui_failure(failure)
+    session.record_restart_failure(failure)
     with pytest.raises(SessionFailure) as rejected:
-        session.restart(failure, deadline=session.begin_budget())
+        session.restart(deadline=session.begin_budget())
     assert rejected.value.observation.code == "binding_changed"
     assert session.profile.mumu_created_timestamp == "111"
     assert selected.mumu_created_timestamp == ""
-    assert not failure.stop_requested
-    assert not failure.start_requested
+    assert session.restart_state.phase == "checking"
     assert session.actions == 0
     assert adb.actions == []
     assert all(call[0] != "api" for call, _, _ in run.calls)
@@ -1144,10 +1144,10 @@ def test_ui_recovery_retries_manager_timeout_before_any_restart_action(
     )
     session.bind(profile(manager), resolved_adb="verified-adb")
     failure = UIUnresponsiveError()
-    session.record_ui_failure(failure)
+    session.record_restart_failure(failure)
     deadline = session.begin_budget()
     if failures == 1:
-        ready = session.restart(failure, deadline=deadline)
+        ready = session.restart(deadline=deadline)
         assert ready.serial == serial
         assert [call[-1] for call, _, _ in run.calls if call[0] == "api"] == [
             "shutdown_player",
@@ -1157,12 +1157,11 @@ def test_ui_recovery_retries_manager_timeout_before_any_restart_action(
         assert 10 <= clock.now < 60
     else:
         with pytest.raises(SessionFailure) as rejected:
-            session.restart(failure, deadline=deadline)
+            session.restart(deadline=deadline)
         assert rejected.value.observation.code == "manager_timeout"
         assert clock.now == 60
         assert not any(call[0] == "api" for call, _, _ in run.calls)
-        assert not failure.stop_requested
-        assert not failure.start_requested
+        assert session.restart_state.phase == "checking"
         assert session.actions == 0
     assert adb.actions == []
 
