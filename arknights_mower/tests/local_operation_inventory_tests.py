@@ -104,11 +104,11 @@ def fake_batch(solver):
     solver._finish_batch(True)
 
 
-def run_native(native, monkeypatch, *, inventory_limit_rules=None):
+def run_native(native, monkeypatch, *, inventory_limit_rules=None, stage_id="AP-5"):
     battle = MagicMock(side_effect=lambda: fake_batch(native.solver))
     monkeypatch.setattr(operation.SceneGraphSolver, "run", battle)
     result = native.solver.run(
-        stage_id="AP-5",
+        stage_id=stage_id,
         target_total_runs=12,
         inventory_limit_rules=inventory_limit_rules,
         simulated_current_ap=720,
@@ -224,3 +224,46 @@ def test_cloud_snapshot_cannot_lead_pending_native_receipt(native, monkeypatch):
     result, _ = run_native(native, monkeypatch)
     assert result["stopped_by_inventory"]
     assert record.get_inventory_counts() == {"采购凭证": 22}
+
+
+def test_annihilation_stage_skips_drop_reader_without_unconfirmed_flag(
+    native, monkeypatch
+):
+    record.save_inventory_counts({"合成玉": 1200})
+    native.reader.return_value = None
+
+    result, battle = run_native(native, monkeypatch, stage_id="Annihilation")
+
+    native.reader.assert_not_called()
+    assert battle.call_count == 2
+    assert result["executed_runs"] == 12
+    assert not result["inventory_unconfirmed"]
+    assert not native.solver.inventory_unconfirmed
+    assert native.solver.current_batch_inventory_recorded
+    assert record.get_inventory_counts() == {"合成玉": 1200}
+
+
+@pytest.mark.parametrize(
+    "eliminate_scene",
+    [Scene.OPERATOR_ELIMINATE, Scene.OPERATOR_ELIMINATE_AGENCY],
+)
+def test_eliminate_scene_skips_drop_reader_even_without_stage_id(
+    native, monkeypatch, eliminate_scene
+):
+    native.solver.stage_id = ""
+    native.solver._prepare_batch_state()
+    native.solver.find = MagicMock(return_value=None)
+    native.solver.tap_element = MagicMock()
+    native.solver._finish_batch = MagicMock()
+    native.solver.recog = SimpleNamespace(img=object(), h=1080, w=1920)
+    native.reader.return_value = None
+
+    native.solver.scene = MagicMock(return_value=eliminate_scene)
+    native.solver.transition()
+
+    native.solver.scene = MagicMock(return_value=Scene.OPERATOR_FINISH)
+    native.solver._record_batch_drops()
+
+    native.reader.assert_not_called()
+    assert not native.solver.inventory_unconfirmed
+    assert native.solver.current_batch_inventory_recorded

@@ -363,6 +363,15 @@ class OperationSolver(SceneGraphSolver):
     def _record_batch_drops(self):
         if self.current_batch_inventory_recorded:
             return
+        if self.stage_id == "Annihilation" or getattr(
+            self, "current_batch_is_annihilation", False
+        ):
+            self.current_batch_inventory_recorded = True
+            logger.debug(
+                "skip operation drop inventory recording for annihilation | stage_id=%s",
+                self.stage_id,
+            )
+            return
         try:
             previous = None
             confirmed = None
@@ -436,6 +445,7 @@ class OperationSolver(SceneGraphSolver):
         self.repeat_mode = "auto"
         self.current_batch_success = False
         self.current_batch_inventory_recorded = False
+        self.current_batch_is_annihilation = self.stage_id == "Annihilation"
         self.current_batch_repeat_count = 1
         self.current_batch_started_at = None
         self.current_batch_finished_at = None
@@ -1092,6 +1102,7 @@ class OperationSolver(SceneGraphSolver):
             )
             return True
         elif scene == Scene.OPERATOR_ELIMINATE:
+            self.current_batch_is_annihilation = True
             logger.debug(
                 "entered OPERATOR_ELIMINATE | stage_id=%s | repeat_count=%s",
                 self.stage_id,
@@ -1124,6 +1135,7 @@ class OperationSolver(SceneGraphSolver):
             self._mark_battle_started()
             self.tap_element("ope_start", interval=2)
         elif scene == Scene.OPERATOR_ELIMINATE_AGENCY:
+            self.current_batch_is_annihilation = True
             logger.debug(
                 "entered OPERATOR_ELIMINATE_AGENCY | stage_id=%s | tap confirm",
                 self.stage_id,
