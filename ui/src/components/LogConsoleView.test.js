@@ -616,4 +616,10 @@ describe('LogConsoleView', () => {
     await nextTick()
     expect(findByClass('cruise-layer--quiet')).toBeTruthy()
   })
+
+  it('enables text selection on log content despite the root userSelect none wrapper', () => {
+    const style = parse(readFileSync(new URL('./LogConsoleView.vue', import.meta.url), 'utf8'))
+      .descriptor.styles[0].content
+    expect(style).toMatch(/\.timeline-scroll\s*\{[^}]*user-select:\s*text/u)
+  })
 })

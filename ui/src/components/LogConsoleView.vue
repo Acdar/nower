@@ -1615,6 +1615,8 @@ watch(
   align-items: center;
   gap: 6px;
   min-width: 0;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .cruise-task-clock {
@@ -1656,6 +1658,8 @@ watch(
   min-width: 0;
   font-size: 12px;
   color: var(--mower-text-muted);
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .recent-clock {
@@ -1843,6 +1847,8 @@ watch(
   display: flex;
   flex-wrap: wrap;
   gap: 7px;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .subplan-chip {
@@ -2061,6 +2067,8 @@ watch(
   flex-direction: column;
   gap: 0;
   padding-right: 4px;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .timeline-section-label {
@@ -2068,6 +2076,8 @@ watch(
   font-size: 11px;
   font-weight: 600;
   color: var(--mower-text-muted);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .timeline-section-label--future {
@@ -2085,6 +2095,8 @@ watch(
   color: var(--mower-text-muted);
   font-size: 11px;
   font-weight: 600;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .timeline-group-label {
@@ -2216,6 +2228,8 @@ watch(
   font: inherit;
   font-size: 11.5px;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .folded-calc-pill:hover {
@@ -2313,6 +2327,8 @@ watch(
   background: transparent;
   color: var(--mower-text-muted);
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .entry-detail-toggle:hover {
@@ -2356,10 +2372,14 @@ watch(
   line-height: 1.5;
   text-align: left;
   cursor: pointer;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .forecast-toggle-text {
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .forecast-rooms {
@@ -2382,6 +2402,8 @@ watch(
   color: var(--mower-text-muted);
   display: inline-flex;
   align-items: center;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .entry-history-link:hover {
@@ -2467,6 +2489,8 @@ watch(
   gap: 8px;
   padding: 5px 0 5px 22px;
   margin: 2px 0;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .now-dot {
@@ -2586,6 +2610,8 @@ watch(
   font-size: 11px;
   font-weight: 500;
   cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .future-rooms-toggle:hover {
