@@ -70,6 +70,7 @@ export const useConfigStore = defineStore('config', () => {
   const maa_stage_inventory_enable = ref(false)
   const maa_stage_limit_rules = ref([])
   const maa_stage_ratio_rules = ref([])
+  let weeklyBindingRevision
   const maa_rg_enable = ref(0)
   const maa_long_task_type = ref('rogue')
   const mail_enable = ref(false)
@@ -255,6 +256,7 @@ export const useConfigStore = defineStore('config', () => {
   const eventShopDefaults = () => ({
     enable: false,
     blacklist: ['数据增补条', '数据增补仪', '家具零件'],
+    rerun_blacklist: [],
     switch_source: ''
   })
   const maa_event_shop = ref(eventShopDefaults())
@@ -347,6 +349,7 @@ export const useConfigStore = defineStore('config', () => {
     }
     return rawRules.map((rule, index) => ({
       name: String(rule?.name || `比例规则 ${index + 1}`).trim(),
+      ...(rule?.activity_binding === true ? { activity_binding: true } : {}),
       enabled: rule?.enabled !== false,
       members: (Array.isArray(rule?.members) ? rule.members : [])
         .filter((member) => member && member.stage && (member.item_id || member.item_name))
@@ -372,6 +375,7 @@ export const useConfigStore = defineStore('config', () => {
 
   function buildWeeklyPlanInventoryConfig() {
     return {
+      ...(weeklyBindingRevision ? { binding_revision: weeklyBindingRevision } : {}),
       enabled: maa_stage_inventory_enable.value,
       limit_rules: normalizeStageLimitRules(maa_stage_limit_rules.value),
       ratio_rules: normalizeStageRatioRules(maa_stage_ratio_rules.value)
@@ -379,6 +383,8 @@ export const useConfigStore = defineStore('config', () => {
   }
 
   function applyWeeklyPlanInventoryConfig(rawConfig = {}) {
+    // 版本跟随整份库存草稿。换日和资源更新只刷新建议，不能把旧草稿标成新版。
+    weeklyBindingRevision = rawConfig.binding_revision
     maa_stage_inventory_enable.value = rawConfig.enabled === true
     maa_stage_limit_rules.value = normalizeStageLimitRules(rawConfig.limit_rules)
     maa_stage_ratio_rules.value = normalizeStageRatioRules(rawConfig.ratio_rules)
@@ -406,7 +412,10 @@ export const useConfigStore = defineStore('config', () => {
 
   async function load_weekly_plan_state() {
     const data = await refresh_weekly_plan_metadata()
-    applyWeeklyPlanInventoryConfig(data.inventory_config)
+    // 两次读取之间可能自动切换，避免把目标方案的库存套到原方案。
+    if (!data.active || data.active === maa_weekly_plan_active.value) {
+      applyWeeklyPlanInventoryConfig(data.inventory_config)
+    }
 
     if (!maa_weekly_plan_active.value) {
       await update_weekly_plan_active('默认', normalizeWeeklyPlan(maa_weekly_plan.value))
@@ -431,6 +440,7 @@ export const useConfigStore = defineStore('config', () => {
       const currentInventoryConfig = buildWeeklyPlanInventoryConfig()
       const payload = {
         active: activeKey,
+        ...(maa_weekly_plan_active.value ? { source_plan: maa_weekly_plan_active.value } : {}),
         source_inventory_config: currentInventoryConfig
       }
       if (createOnly) payload.create_only = true
@@ -464,6 +474,10 @@ export const useConfigStore = defineStore('config', () => {
       maa_weekly_plan_active.value,
       maa_weekly_plan.value
     )
+    // 定时保存没有等待方。保留原请求的失败状态，供离开页面前的检查使用。
+    weeklyPlanSaveRequest.catch((error) => {
+      config_save_error.value = error.response?.data?.message || error.message || '周计划保存失败'
+    })
     return weeklyPlanSaveRequest
   }
 
@@ -599,6 +613,7 @@ export const useConfigStore = defineStore('config', () => {
       maa_weekly_plan.value = normalizeWeeklyPlan(response.data.maa_weekly_plan)
       maa_weekly_plan_active.value = response.data.maa_weekly_plan_active || ''
       applyWeeklyPlanInventoryConfig({
+        binding_revision: response.data.maa_stage_binding_revision,
         enabled: response.data.maa_stage_inventory_enable,
         limit_rules: response.data.maa_stage_limit_rules,
         ratio_rules: response.data.maa_stage_ratio_rules
@@ -1124,6 +1139,9 @@ export const useConfigStore = defineStore('config', () => {
         ) {
           // Inventory edits belong to the plan shown when this draft is saved.
           payload.maa_weekly_plan_active = submitted.maa_weekly_plan_active
+          if ('maa_stage_ratio_rules' in payload && weeklyBindingRevision) {
+            payload.maa_stage_binding_revision = weeklyBindingRevision
+          }
         }
         config_saving.value = true
         try {
