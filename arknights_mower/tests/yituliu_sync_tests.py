@@ -109,7 +109,8 @@ def test_payload_matches_documented_fields_and_potential_index(sync_case):
     _, _, _, snapshot, definitions = sync_case
     original = copy.deepcopy(snapshot)
     body = sync.build_upload_payload(snapshot, definitions)
-    assert set(body) == {"playerInfo", "operators"}
+    assert set(body) == {"source", "playerInfo", "operators"}
+    assert body["source"] == "skland"
     assert body["playerInfo"] == {"akUid": "12345678"}
     assert body["operators"] == [
         {
@@ -480,6 +481,7 @@ def test_invalid_confirmation_never_advances_success_baseline(sync_case, confirm
         (80008, "arknights-data.write"),
         (10002, "字段"),
         (30006, "2 秒"),
+        (30008, "队列"),
         (40003, "限流服务"),
         (40004, "冲突"),
         (40001, "繁忙"),
@@ -749,4 +751,47 @@ def test_upload_preserves_three_masteries_and_all_module_branches(sync_case):
         "equipA": 2,
         "equipB": 1,
     }
+    session.post.assert_called_once()
+
+
+def test_over_limit_operator_roster_is_rejected_before_network(sync_case):
+    _, session, _, snapshot, definitions = sync_case
+    template = copy.deepcopy(snapshot["data"]["characters"][0])
+    snapshot["data"]["characters"] = []
+    definitions.clear()
+    for index in range(1001):
+        cid = f"char_test_{index}"
+        entry = copy.deepcopy(template)
+        entry["id"] = cid
+        snapshot["data"]["characters"].append(entry)
+        definitions[cid] = {
+            "rarity": 6,
+            "modules": [{"id": "module_x", "type": "DRE-X"}],
+        }
+    sync.save_token(TOKEN)
+    with pytest.raises(ValueError, match="干员缓存为空或无效"):
+        sync.sync_cached_operators(snapshot)
+    session.post.assert_not_called()
+
+
+def test_legacy_digest_without_source_uploads_with_skland_source_then_skips(sync_case):
+    from hashlib import sha256
+
+    paths, session, _, snapshot, definitions = sync_case
+    sync.save_token(TOKEN)
+    old_payload = sync.build_upload_payload(snapshot, definitions)
+    old_payload.pop("source")
+    saved = json.loads(paths["@app/config/yituliu_sync.json"].read_text())
+    saved.update(
+        last_synced_fingerprint=sha256(
+            json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        last_synced_at=123,
+        last_synced_count=1,
+    )
+    paths["@app/config/yituliu_sync.json"].write_text(json.dumps(saved))
+    result = sync.sync_after_cultivate(snapshot)
+    assert result["success"] and not result.get("skipped")
+    assert session.post.call_args.kwargs["json"]["source"] == "skland"
+    assert sync.sync_after_cultivate(snapshot)["skipped"]
     session.post.assert_called_once()

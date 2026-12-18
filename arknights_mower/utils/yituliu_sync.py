@@ -95,7 +95,7 @@ def build_upload_payload(snapshot, definitions):
         raise ValueError("缓存中的游戏 UID 无效，请重新同步森空岛")
     data = snapshot.get("data")
     chars = data.get("characters") if isinstance(data, dict) else None
-    if not isinstance(chars, list) or not 1 <= len(chars) <= 2000:
+    if not isinstance(chars, list) or not 1 <= len(chars) <= 1000:
         raise ValueError("干员缓存为空或无效，请重新同步森空岛")
     rows, seen = [], set()
     for char in chars:
@@ -144,6 +144,7 @@ def build_upload_payload(snapshot, definitions):
             row[f"equip{branch}"] = max(row[f"equip{branch}"], level)
         rows.append(row)
     return {
+        "source": "skland",
         "playerInfo": {"akUid": uid},
         "operators": rows,
     }
@@ -183,6 +184,7 @@ def _upload(payload, token):
             80008: "一图流令牌缺少 arknights-data.write 权限，请生成并保存干员只写 PAT",
             10002: "一图流拒绝上传字段，请更新资源并重新同步森空岛",
             30006: "一图流上传过于频繁，请稍后手动重试",
+            30008: "一图流上传队列已满，请稍后手动重试",
             40003: "一图流限流服务暂不可用，请稍后手动重试",
             40004: "一图流数据保存冲突，请稍后重新同步",
             40001: "一图流服务繁忙，请稍后手动重试",
