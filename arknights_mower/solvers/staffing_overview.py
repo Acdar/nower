@@ -1,5 +1,6 @@
 """在一次读心情或换班中复用进驻总览，离开总览前清除房间定位。"""
 
+from contextlib import contextmanager
 from datetime import datetime
 from functools import wraps
 from time import monotonic
@@ -22,14 +23,15 @@ from arknights_mower.utils.staffing_overview import (
     cards,
     detail_title,
     empty_room_card,
-    idle_training_slots,
     needs_name_refresh,
     overview_tab,
     read_overview,
     selected,
     single_production_slot,
     switch_names,
+    training_active,
     training_idle_on_map,
+    training_slots_match,
     work_titles,
 )
 
@@ -42,26 +44,31 @@ class OverviewFallbackDeferred(Exception):
     """总览复核失败，剩余时间不足以在关键任务前进房。"""
 
 
+@contextmanager
+def staffing_session(solver, *, dispatch=False, resume=False):
+    """每批重新定位房间。调度器接手换班后的页面，独立巡检仍返回地图。"""
+    previous = getattr(solver, "_overview", None)
+    if isinstance(previous, StaffingOverview) or not isinstance(
+        getattr(solver, "recog", None), Recognizer
+    ):
+        yield
+        return
+    session = StaffingOverview(solver)
+    session.resuming = resume
+    solver._overview = session
+    try:
+        yield
+        if not dispatch:
+            session.leave()
+    finally:
+        solver._overview = previous
+
+
 def staffing_batch(function):
     @wraps(function)
     def run(solver, *args, **kwargs):
-        # 经验速率需要同一岗位的连续精读，不能用总览的整数心情替代。
-        if not isinstance(getattr(solver, "recog", None), Recognizer) or not getattr(
-            solver.op_data, "mood_calculation_enabled", False
-        ):
+        with staffing_session(solver):
             return function(solver, *args, **kwargs)
-        previous = getattr(solver, "_overview", None)
-        if isinstance(previous, StaffingOverview):
-            # 初始化的设施巡检与选人页扫描共用一次总览，只有外层负责退出。
-            return function(solver, *args, **kwargs)
-        session = StaffingOverview(solver)
-        solver._overview = session
-        try:
-            result = function(solver, *args, **kwargs)
-            session.leave()
-            return result
-        finally:
-            solver._overview = previous
 
     return run
 
@@ -77,6 +84,7 @@ class StaffingOverview:
     def __init__(self, solver):
         self.solver = solver
         self.room = None
+        self.resuming = False
         self.pending_plan = None
         self.work_map_checked = False
         self.trade_checks = {}
@@ -119,8 +127,9 @@ class StaffingOverview:
             )
 
     def leave(self):
-        if self.room is None:
+        if self.room is None and not self.resuming:
             return
+        self.resuming = False
         self.room = None
         solver = self.solver
         if overview_tab(solver.recog.img):
@@ -195,12 +204,13 @@ class StaffingOverview:
         if room not in self.titles:
             self.leave()
             return False
-        if self.room is None:
+        if self.room is None and not (self.resuming and overview_tab(solver.recog.img)):
             if solver.scene() != Scene.INFRA_MAIN or not (
                 button := solver.find("infra_overview")
             ):
                 return False
             solver.tap(button, interval=0.5)
+        self.resuming = False
         new_dorm = room.startswith("dormitory_") and self.room != room
         self.room = room
         self.single_production_slot = False
@@ -409,9 +419,9 @@ class StaffingOverview:
             self.leave()
             return False
 
-    def read_idle_training(self, map_idle):
-        """只接收同帧的训练室名单和岗位状态。待收取及减半保护仍需进房。"""
-        from arknights_mower.solvers.mastery_reader import PROTECT_OPERATORS
+    def read_training(self, map_idle, *, rescue=False, protection_only=False):
+        """总览可确认空闲或保护两岗，专精结算和手动训练冲突仍需房内计时。"""
+        from arknights_mower.solvers.mastery_reader import PROTECT_OPERATORS, RoomState
 
         if not self.enter("train"):
             return None
@@ -426,17 +436,64 @@ class StaffingOverview:
             return None
         img = self.solver.recog.img
         y = cards(img, "work").get("训练室")
-        if y is None or not idle_training_slots(img, y, reading.slots):
-            return None
-        support, trainee = reading.slots
-        if config.conf.mastery_enabled and (
-            isinstance(getattr(self.solver, "amiya_pending_plan_id", None), int)
-            or trainee.name
-            and (not map_idle or support.name in PROTECT_OPERATORS)
+        if y is None or (
+            config.conf.mastery_enabled
+            and isinstance(getattr(self.solver, "amiya_pending_plan_id", None), int)
         ):
             return None
+        support, trainee = reading.slots
+        active = bool(rescue and trainee.name and training_active(img, y))
+        if not training_slots_match(img, y, reading.slots, active=active):
+            return None
+        if not active:
+            if trainee.name and (
+                config.conf.mastery_enabled
+                and support.name in PROTECT_OPERATORS
+                or (config.conf.mastery_enabled or rescue)
+                and not map_idle
+            ):
+                return None
+        elif not protection_only:
+            from arknights_mower.utils.mastery_support_data import (
+                trainee_schedule_conflict,
+            )
+
+            if config.conf.mastery_enabled or trainee_schedule_conflict(
+                trainee.name, allow_replacements=False
+            ):
+                return None
         self.solver.op_data.overview_rooms.add("train")
-        return reading
+        return RoomState(
+            "training" if active else "empty",
+            support_slot=support.name,
+            train_slot=trainee.name,
+            slots_read=True,
+            slots_reliable=True,
+            support_mood=support.mood,
+            train_mood=trainee.mood,
+        ), reading
+
+    def rescue_training(self, targets=None):
+        """救急只核对保护状态，不在这里收取训练或更新专精计划。"""
+        # 只核对留任时不离开总览。若实际名单已变，不能凭旧记录放行换人。
+        expected = idle_training_roster(self.solver) if targets and self.room else None
+        keep = targets and training_roster_matches(self.solver, targets, expected)
+        try:
+            result = self.read_training(
+                keep or self.training_idle(), rescue=True, protection_only=True
+            )
+        except (RecognizeError, AgentSelectionNotReady) as error:
+            logger.debug("进驻总览未确认救急训练岗位：%s", error)
+            result = None
+        if result is not None:
+            state, reading = result
+            if not keep or (state.support_slot, state.train_slot) == expected:
+                return state, self.solver.get_agent_from_room(
+                    "train", training_overview=reading
+                )
+        self.solver.op_data.overview_rooms.discard("train")
+        self.leave()
+        return None, None
 
     def training_idle(self):
         solver = self.solver
@@ -531,6 +588,7 @@ class StaffingOverview:
                     y,
                     length,
                     need_product=need_product,
+                    work_bars=not solver.op_data.mood_calculation_enabled,
                 )
                 if reading is not None:
                     return reading
@@ -628,7 +686,7 @@ def enter_staffing_room(
                     expected = idle_training_roster(solver)
                     allow_overview = expected is not None
                 # 缓存只决定是否先读总览。未查地图时，两岗实读只能确认留任。
-                if allow_overview and session.room is not None:
+                if allow_overview and (session.room is not None or session.resuming):
                     cached = expected or solver.op_data.get_current_room(room, True)
                     verify_only = training_roster_matches(solver, training_plan, cached)
                 if allow_overview and not verify_only:

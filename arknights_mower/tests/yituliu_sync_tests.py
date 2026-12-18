@@ -135,6 +135,21 @@ def test_payload_matches_documented_fields_and_potential_index(sync_case):
     assert snapshot == original
 
 
+def test_roster_limit_rejects_the_entire_upload_before_network(sync_case):
+    _, session, response, snapshot, definitions = sync_case
+    sync.save_token(TOKEN)
+    char = snapshot["data"]["characters"][0]
+    roster = [dict(char, id=f"char_{index}") for index in range(1000)]
+    snapshot["data"]["characters"] = roster
+    definitions.update({row["id"]: definitions["char_test"] for row in roster})
+    response.json.return_value["data"]["createdCount"] = 1000
+    assert sync.sync_after_cultivate(snapshot)["count"] == 1000
+    roster.append(char)
+    result = sync.sync_after_cultivate(snapshot)
+    assert not result["success"] and "1000" in result["message"]
+    session.post.assert_called_once()
+
+
 def test_old_cache_requires_refresh_without_guessing_account(sync_case):
     _, session, _, snapshot, definitions = sync_case
     del snapshot["_mower_player"]
@@ -481,7 +496,7 @@ def test_invalid_confirmation_never_advances_success_baseline(sync_case, confirm
         (80008, "arknights-data.write"),
         (10002, "字段"),
         (30006, "2 秒"),
-        (30008, "队列"),
+        (30008, "上传繁忙"),
         (40003, "限流服务"),
         (40004, "冲突"),
         (40001, "繁忙"),
@@ -543,15 +558,28 @@ def test_failure_never_switches_credential_endpoint(sync_case, token, url, outco
     assert session.post.call_args.args == (url,)
 
 
+@pytest.mark.parametrize("token, status", [(TOKEN, 400), ("ab" * 32, 200)])
+def test_missing_source_reports_local_upgrade_guidance(sync_case, token, status):
+    _, session, response, snapshot, _ = sync_case
+    sync.save_token(token)
+    response.status_code = status
+    response.json.return_value = {"code": 10002, "msg": "source 不能为空"}
+    result = sync.sync_after_cultivate(snapshot)
+    assert not result["success"]
+    assert "source" in result["message"] and "更新 Mower" in result["message"]
+    assert sync.token_status()["last_sync_error"] == result["message"]
+    session.post.assert_called_once()
+
+
 def test_pat_http_400_field_error_preserves_local_diagnostic(sync_case):
     _, session, response, snapshot, _ = sync_case
     sync.save_token(TOKEN)
     response.status_code = 400
     response.raise_for_status.side_effect = requests.HTTPError()
-    response.json.return_value = {"code": 10002, "msg": TOKEN}
+    response.json.return_value = {"code": 10002, "msg": f"source 不能为空 {TOKEN}"}
     result = sync.sync_after_cultivate(snapshot)
     assert not result["success"] and "字段" in result["message"]
-    assert TOKEN not in result["message"]
+    assert "10002" in result["message"] and TOKEN not in result["message"]
     session.post.assert_called_once()
 
 
@@ -620,11 +648,12 @@ def test_invalid_operator_ids_are_rejected_before_network(sync_case, cid):
     session.post.assert_not_called()
 
 
+@pytest.mark.parametrize("token", [TOKEN, "ab" * 32])
 def test_manual_sync_refreshes_skland_before_single_upload_and_uses_new_roster(
-    sync_case, monkeypatch
+    sync_case, monkeypatch, token
 ):
     _, session, _, snapshot, _ = sync_case
-    sync.save_token(TOKEN)
+    sync.save_token(token)
     fresh = copy.deepcopy(snapshot)
     fresh["data"]["characters"][0]["level"] = 80
     syncer = SimpleNamespace(yituliu_sync_result=None)
@@ -644,7 +673,10 @@ def test_manual_sync_refreshes_skland_before_single_upload_and_uses_new_roster(
     assert sync.refresh_and_sync_operators()["success"]
     syncer.start.assert_called_once_with(force_inventory=True)
     session.post.assert_called_once()
-    assert session.post.call_args.kwargs["json"]["operators"][0]["level"] == 80
+    body = session.post.call_args.kwargs["json"]
+    assert body["source"] == "skland"
+    assert body["playerInfo"] == {"akUid": "12345678"}
+    assert body["operators"][0]["level"] == 80
 
 
 @pytest.mark.parametrize("outcome", [False, ValueError("must-not-expose-credential")])
@@ -684,13 +716,17 @@ def test_manual_sync_without_pat_does_not_start_refresh(sync_case, monkeypatch):
     factory.assert_not_called()
 
 
-def test_corrected_progression_replaces_legacy_digest_then_skips(sync_case):
+@pytest.mark.parametrize("legacy", ["missing_source", "combined_skill_levels"])
+def test_corrected_progression_replaces_legacy_digest_then_skips(sync_case, legacy):
     from hashlib import sha256
 
     paths, session, _, snapshot, definitions = sync_case
     sync.save_token(TOKEN)
     old_payload = sync.build_upload_payload(snapshot, definitions)
-    old_payload["operators"][0].update(skill1=8, skill2=10, potentialRank=5)
+    if legacy == "missing_source":
+        del old_payload["source"]
+    else:
+        old_payload["operators"][0].update(skill1=8, skill2=10, potentialRank=5)
     saved = json.loads(paths["@app/config/yituliu_sync.json"].read_text())
     saved.update(
         last_synced_fingerprint=sha256(
@@ -702,6 +738,7 @@ def test_corrected_progression_replaces_legacy_digest_then_skips(sync_case):
     paths["@app/config/yituliu_sync.json"].write_text(json.dumps(saved))
     result = sync.sync_after_cultivate(snapshot)
     assert result["success"] and not result.get("skipped")
+    assert session.post.call_args.kwargs["json"]["source"] == "skland"
     uploaded = session.post.call_args.kwargs["json"]["operators"][0]
     assert uploaded["mainSkillLevel"] == 7
     assert (uploaded["skill1"], uploaded["skill2"], uploaded["skill3"]) == (1, 3, 0)
@@ -751,47 +788,4 @@ def test_upload_preserves_three_masteries_and_all_module_branches(sync_case):
         "equipA": 2,
         "equipB": 1,
     }
-    session.post.assert_called_once()
-
-
-def test_over_limit_operator_roster_is_rejected_before_network(sync_case):
-    _, session, _, snapshot, definitions = sync_case
-    template = copy.deepcopy(snapshot["data"]["characters"][0])
-    snapshot["data"]["characters"] = []
-    definitions.clear()
-    for index in range(1001):
-        cid = f"char_test_{index}"
-        entry = copy.deepcopy(template)
-        entry["id"] = cid
-        snapshot["data"]["characters"].append(entry)
-        definitions[cid] = {
-            "rarity": 6,
-            "modules": [{"id": "module_x", "type": "DRE-X"}],
-        }
-    sync.save_token(TOKEN)
-    with pytest.raises(ValueError, match="干员缓存为空或无效"):
-        sync.sync_cached_operators(snapshot)
-    session.post.assert_not_called()
-
-
-def test_legacy_digest_without_source_uploads_with_skland_source_then_skips(sync_case):
-    from hashlib import sha256
-
-    paths, session, _, snapshot, definitions = sync_case
-    sync.save_token(TOKEN)
-    old_payload = sync.build_upload_payload(snapshot, definitions)
-    old_payload.pop("source")
-    saved = json.loads(paths["@app/config/yituliu_sync.json"].read_text())
-    saved.update(
-        last_synced_fingerprint=sha256(
-            json.dumps(old_payload, sort_keys=True, separators=(",", ":")).encode()
-        ).hexdigest(),
-        last_synced_at=123,
-        last_synced_count=1,
-    )
-    paths["@app/config/yituliu_sync.json"].write_text(json.dumps(saved))
-    result = sync.sync_after_cultivate(snapshot)
-    assert result["success"] and not result.get("skipped")
-    assert session.post.call_args.kwargs["json"]["source"] == "skland"
-    assert sync.sync_after_cultivate(snapshot)["skipped"]
     session.post.assert_called_once()
