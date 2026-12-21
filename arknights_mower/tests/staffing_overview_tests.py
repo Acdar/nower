@@ -420,13 +420,13 @@ def test_overview_bar_rejects_obstructions_and_uniform_backgrounds():
     x = 979 + 168 * index
     line = image[y + 175, x : x + 116]
     line[:] = 137
-    assert screen._dorm_bar_mood(image, y, index) is None
+    assert screen._bar_mood(image, y, index) is None
     line[:79] = 255
-    assert screen._dorm_bar_mood(image, y, index) == pytest.approx(79 * 24 / 116)
+    assert screen._bar_mood(image, y, index) == pytest.approx(81 * 24 / 118)
     line[97:110] = 245
-    assert screen._dorm_bar_mood(image, y, index) is None
+    assert screen._bar_mood(image, y, index) is None
     line[:] = 255
-    assert screen._dorm_bar_mood(image, y, index) is None
+    assert screen._bar_mood(image, y, index) is None
 
 
 def test_ice_share_follows_pending_charge_without_changing_fiammetta_clock(staff):
@@ -495,10 +495,12 @@ def test_fiammetta_restore_uses_complete_plan_without_map_lookup(work_layout):
     assert s._overview.room == room and s._overview.title == "制造站1"
 
 
-def test_fiammetta_charge_and_restore_from_overview(staff, monkeypatch):
+@pytest.mark.parametrize("calculated", [False, True])
+def test_fiammetta_charge_and_restore_from_overview(staff, monkeypatch, calculated):
     from arknights_mower.solvers import base_schedule
     from arknights_mower.utils.operators import Operator
 
+    config.conf.test_mood_calculation = calculated
     s = staff
     room = "dormitory_2"
     target = "歌蕾蒂娅"
@@ -580,13 +582,21 @@ def test_fiammetta_charge_and_restore_from_overview(staff, monkeypatch):
     s.read_operator_time.assert_not_called()
 
 
-def test_arrange_from_overview_and_read_back_empty_station(staff):
+@pytest.mark.parametrize("calculated", [False, True])
+@pytest.mark.parametrize("rescue", [False, True])
+def test_arrange_from_overview_and_read_back_empty_station(staff, calculated, rescue):
+    config.conf.test_mood_calculation = calculated
     s = staff
     room = "room_3_2"
     config.conf.product_switching.enable = True
     s.op_data.plan[room].append(Room("芬", "", []))
     s.task.plan = {room: ["", ""]}
-    s.task.backup_retention_empty_slots = {(room, 0): "香草", (room, 1): "调香师"}
+    if rescue:
+        s.task = SchedulerTask(task_plan=s.task.plan)
+        s.task.emergency_staffing = True
+        s.emergency_state = {"phase": "staffing", "staffing_plan": {room: ["", ""]}}
+    else:
+        s.task.backup_retention_empty_slots = {(room, 0): "香草", (room, 1): "调香师"}
     s._overview.titles[room] = "制造站2"
     s._overview.room = room
     before = frame("gold")
@@ -830,7 +840,7 @@ def test_selection_title_must_match_room_number(staff):
 
 @pytest.mark.parametrize("calculated", [False, True])
 @pytest.mark.parametrize("action", ["read", "arrange"])
-def test_only_calculated_batches_try_overview(staff, calculated, action):
+def test_both_mood_modes_try_overview(staff, calculated, action):
     from unittest.mock import call
 
     from arknights_mower.utils.csleep import MowerExit
@@ -848,7 +858,7 @@ def test_only_calculated_batches_try_overview(staff, calculated, action):
             s._read_agent_mood(rooms={"central"})
         else:
             s.agent_arrange(s.task.plan)
-    assert (call("infra_overview") in s.find.call_args_list) is calculated
+    assert call("infra_overview") in s.find.call_args_list
     s.enter_room.assert_called_once_with("central")
     assert s._overview is None
 
@@ -904,8 +914,17 @@ def startup_trade(work_layout, incident):
 
 
 @pytest.mark.parametrize("card", ["trade", "orundum", "unreadable"])
-def test_startup_reuses_order_then_checks_unselected_trade_card(startup_trade, card):
+@pytest.mark.parametrize("rescue", [False, True])
+def test_startup_reuses_order_then_checks_unselected_trade_card(
+    startup_trade, card, rescue
+):
     s, room, order = startup_trade
+    if rescue:
+        config.conf.automatic_rescue_enable = True
+        s._emergency_startup_pending = True
+        s._emergency_operation_fits = Mock(return_value=True)
+        s._emergency_replan_releases = Mock()
+        s._emergency_save = Mock()
     start = order.time
     s._read_agent_mood(rooms={room})
     s.enter_room.assert_called_once_with(room)
@@ -1187,6 +1206,101 @@ def test_missing_work_type_checks_map_once_before_reading(staff, error):
     session._map_work_rooms.assert_called_once()
 
 
+@pytest.mark.parametrize("phase", ["recovering", "returning"])
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_rescue_scan_saves_only_unread_rooms_and_leaves_overview(
+    work_layout, phase, interrupt
+):
+    s = work_layout
+    s._overview = None
+    room, dorm = "room_1_2", "dormitory_2"
+    s.op_data.plan[room] = [Room("Free", "", [], facility="制造站")] * 3
+    s.op_data.plan[dorm] = [Room("Free", "", [])] * 5
+    s.tasks = []
+    state = s.emergency_state = {"phase": phase, "pending_read_rooms": [dorm, room]}
+    s._emergency_operation_fits = Mock(side_effect=[True, not interrupt, True])
+    s._emergency_replan_releases = Mock()
+    saved = []
+    s._emergency_save = lambda: saved.append(state["pending_read_rooms"].copy())
+    button = (178, 181)
+    s.find.side_effect = lambda key: button if key == "infra_overview" else None
+
+    def tap(point, **kw):
+        if point == button:
+            show(s, frame("records"))
+        elif point == (1700, 55):
+            image = frame("dorm")
+            image[440:600, 636:645] = 210
+            image[751:988, :565] = 190
+            show(s, image)
+        else:
+            assert point == (720, 456)
+            show(s, frame("dorm"))
+
+    s.tap = Mock(side_effect=tap)
+    del s.get_agent_from_room
+    assert (
+        s._emergency_read_rooms([dorm, room], yield_to_releases=True) is not interrupt
+    )
+    if interrupt:
+        assert state["pending_read_rooms"] == [dorm]
+        assert s._overview is None
+        assert s._emergency_read_rooms([dorm, room], yield_to_releases=True)
+    assert s.op_data.get_current_room(room, True) == ["砾", "杰西卡", "白面鸮"]
+    assert s.op_data.get_current_room(dorm, True) == [
+        "伊桑",
+        "松果",
+        "罗比菈塔",
+        "泡普卡",
+        "远山",
+    ]
+    assert saved == [[dorm], []]
+    assert "pending_read_rooms" not in state
+    assert s._emergency_replan_releases.call_count == 2
+    assert s.back.call_count == 1 + int(interrupt)
+    assert s._overview is None
+    s.enter_room.assert_not_called()
+
+
+def test_rescue_recheck_protects_training_and_falls_back_for_unreadable_room(staff):
+    s = staff
+    s._overview = None
+    s.tasks = []
+    s.emergency_state = {"phase": "recovering", "training_recheck_pending": True}
+    s._emergency_training_recheck_needed = Mock(return_value=True)
+    s._emergency_recheck_training = Mock()
+    s.back_to_infrastructure = Mock()
+    room = "dormitory_2"
+    s.op_data.plan[room] = [Room("Free", "", [])] * 5
+    s.get_agent_from_room = Mock()
+    assert s._emergency_read_rooms([room, "train"])
+    s._emergency_recheck_training.assert_called_once()
+    s.enter_room.assert_called_once_with(room)
+    s.get_agent_from_room.assert_called_once_with(room, None, force_mood=True)
+    s.back.assert_called_once()
+    assert s._overview is None
+
+
+@pytest.mark.parametrize("release", [False, True])
+def test_rescue_staffing_uses_card_order(work_layout, release):
+    s = work_layout
+    plan = {"dormitory_2": ["Current"], "room_1_1": ["Current"], "meeting": ["Current"]}
+    s.task = SchedulerTask(task_plan=plan)
+    s.task.emergency_staffing = True
+    s.task.emergency_recovery_release = release
+    s.task.emergency_takeover = not release
+    s.emergency_state = {"phase": "recovering" if release else "staffing"}
+    s.agent_arrange_room = Mock(return_value={})
+    s._read_arrangement_order_times = Mock()
+    assert s._arrangement_overview() is s._overview
+    s.agent_arrange(plan)
+    assert [c.args[1] for c in s.agent_arrange_room.call_args_list] == [
+        "meeting",
+        "room_1_1",
+        "dormitory_2",
+    ]
+
+
 def test_batch_reuses_overview_then_exits_to_map(staff):
     from arknights_mower.solvers.staffing_overview import staffing_batch
 
@@ -1243,6 +1357,81 @@ def dorm_one(*, occupied):
     return image
 
 
+def test_dispatch_reuses_page_but_rechecks_dorm_after_planning_wake(staff):
+    s = staff
+    s._overview = None
+    button = ((30, 127), (353, 237))
+    target = dorm_one(occupied=True)
+    target[751:895, 40:239] = frame("records")[751:895, 40:239]
+    target[895:985, 40:239] = frame("gold")[751:841, 40:239]
+    screens = {button: frame("work"), (1700, 55): frame("dorm"), (720, 218): target}
+    s.tap = Mock(side_effect=lambda point, **kw: show(s, screens[point]))
+    visits = []
+
+    def arrange(task, get_time):
+        assert s._overview.room is None
+        room = next(iter(task.plan))
+        enter_staffing_room(s, room)
+        assert s._overview.room == room
+        visits.append((room, s._overview.read(5, False).slots[0].name))
+        task.plan.clear()
+
+    s._arrange_with_shift_refresh_rules = arrange
+    s._prepare_shift_cycle = Mock()
+    s.backup_plan_solver = Mock(return_value=False)
+    s.plan_metadata = Mock()
+    s.scene_graph_navigation = Mock()
+    for kind, room in [
+        (TaskTypes.NOT_SPECIFIC, "dormitory_2"),
+        (TaskTypes.NOT_SPECIFIC, None),
+        (TaskTypes.RE_ORDER, "dormitory_1"),
+    ]:
+        s.task = SchedulerTask(
+            task_type=kind, task_plan={room: ["Current"] * 4 + ["芬"]} if room else {}
+        )
+        s.tasks = [s.task]
+        s.planned = s.todo_task = s.collect_notification = False
+        if not visits:
+            s.find.side_effect = lambda key: button if key == "infra_overview" else True
+        else:
+            s.scene.return_value = Scene.INFRA_ARRANGE
+            s.find.side_effect = AssertionError("不应查找地图锚点")
+        s.transition()
+        assert s.task is None
+        assert s._overview is None
+        s.back.assert_not_called()
+        s.scene_graph_navigation.assert_not_called()
+    assert visits == [("dormitory_2", "伊桑"), ("dormitory_1", "砾")]
+    assert [call.args[0] for call in s.tap.call_args_list] == [
+        button,
+        (1700, 55),
+        (720, 218),
+    ]
+    s.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["order", "startup", "wrong_page", "notification"])
+def test_dispatch_requires_map_for_non_staffing_work(staff, reason):
+    s = staff
+    s._overview = None
+    s.task.plan = {"central": ["黑角"]}
+    s.scene.return_value = Scene.INFRA_ARRANGE
+    show(s, frame("dorm") if reason != "wrong_page" else frame("selection"))
+    if reason == "order":
+        s.task.type = TaskTypes.RUN_ORDER
+    elif reason == "startup":
+        s._startup_run_order_check_pending = True
+    elif reason == "notification":
+        s.task = None
+        s.planned = s.todo_task = True
+        s.collect_notification = False
+    s.infra_main = Mock()
+    s.scene_graph_navigation = Mock()
+    s.transition()
+    s.infra_main.assert_not_called()
+    s.scene_graph_navigation.assert_called_once_with(Scene.INFRA_MAIN)
+
+
 @pytest.mark.parametrize("occupied", [True, False])
 def test_dorm_switch_rejects_old_residents_before_writing(staff, occupied):
     s = staff
@@ -1259,6 +1448,16 @@ def test_dorm_switch_rejects_old_residents_before_writing(staff, occupied):
     s.enter_room.assert_called_once_with(room)
     assert s.op_data.get_current_room(room, True) == old
     assert s._overview.room is None
+
+
+def test_dorm_selection_avoids_lock_editor_even_with_several_locked_beds():
+    image = frame("dorm")
+    for i in range(5):
+        x = 1020 + i * 168
+        image[444:448, x - 74 : x + 75] = (239, 114, 32)
+        assert screen.dorm_selection_x(image, 420) == x
+        image[448:560, x - 74 : x - 70] = (239, 114, 32)
+    assert screen.dorm_selection_x(image, 420) is None
 
 
 def test_dorm_white_border_identifies_the_room_and_left_panel_identifies_beds():
@@ -1315,7 +1514,11 @@ def test_empty_manufacture_without_facility_in_plan_skips_routine_drone(staff):
     s.refresh_facility_state.assert_not_called()
 
 
-def test_overview_mood_cannot_end_or_start_work_rate_sample(staff, monkeypatch):
+@pytest.mark.parametrize("calculated", [False, True])
+def test_overview_mood_cannot_end_or_start_work_rate_sample(
+    staff, monkeypatch, calculated
+):
+    config.conf.test_mood_calculation = calculated
     s = staff
     room = "room_3_2"
     s.op_data.plan[room].append(Room("芬", "", []))
@@ -1347,6 +1550,95 @@ def test_overview_mood_cannot_end_or_start_work_rate_sample(staff, monkeypatch):
     )
     assert op.depletion_rate == 1
     assert op.recall_work_rate[0] == 1
+
+
+def test_empirical_work_bars_learn_without_countdown(staff, monkeypatch):
+    s = staff
+    config.conf.test_mood_calculation = False
+    s.defer_backup_plan_until_mood_read = True
+    room = "room_3_2"
+    s.op_data.plan[room].append(Room("芬", "", []))
+    s._overview.titles[room] = "制造站2"
+    s._overview.room = room
+    image = frame("gold")
+    image[751:793, 239:362] = 0
+    show(s, image)
+    assert s._overview.enter(room)
+    for hour, mood, width in [(0, 19, 94), (2, 17, 84)]:
+        mock_overview_mood(monkeypatch, mood, None)
+        image[307, 979:1095] = 182
+        image[307, 979 : 979 + width] = 255
+        sampled = SAMPLED + timedelta(hours=hour)
+        s.recog.capture_started_at = sampled
+        s.get_agent_from_room(room, force_mood=True)
+        op = s.op_data.operators["香草"]
+        assert op.mood == pytest.approx((width + 2) * 24 / 118)
+        assert op.time_stamp == sampled
+        assert op.work_rate_sample_eligible
+    assert op.depletion_rate == pytest.approx(5 * 24 / 118)
+    assert not s.op_data.mood_model.enabled
+    assert getattr(s, "_initial_overview_moods", None) is None
+    s.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("width", [0, 12, 115, 116])
+def test_empirical_partial_mood_never_needs_a_second_frame(staff, monkeypatch, width):
+    s = staff
+    config.conf.test_mood_calculation = False
+    room = "room_3_2"
+    s.op_data.plan[room].append(Room("芬", "", []))
+    s._overview.titles[room] = "制造站2"
+    s._overview.room = room
+    image = frame("gold")
+    image[751:793, 239:362] = 0
+    mock_overview_mood(monkeypatch, 23, None)
+    image[307, 979:1095] = 137
+    image[307, 979 : 979 + width] = 255
+    show(s, image)
+    assert s._overview.enter(room)
+    s.get_agent_from_room(room, force_mood=True)
+    op = s.op_data.operators["香草"]
+    assert op.mood == pytest.approx(117 * 24 / 118 if width in (115, 116) else 23)
+    assert op.work_rate_sample_eligible == (width == 115)
+    assert room in s.op_data.overview_rooms
+    s.enter_room.assert_not_called()
+    s.recog.update.assert_not_called()
+
+
+def test_work_bar_above_bottom_controls_remains_visible():
+    img = frame("records")
+    for y in (779, 830):
+        img[y + 175, 1315:1431] = 182
+        img[y + 175, 1315:1409] = 255
+    assert screen._bar_mood(img, 779, 2, work=True) == pytest.approx(96 * 24 / 118)
+    assert screen._bar_mood(img, 830, 2, work=True) is None
+
+
+def test_empirical_exhaustion_uses_work_bar_without_skill_model(staff, monkeypatch):
+    s = staff
+    config.conf.test_mood_calculation = False
+    room = "room_3_2"
+    s.op_data.plan[room].append(Room("芬", "", []))
+    s._overview.titles[room] = "制造站2"
+    s._overview.room = room
+    image = frame("gold")
+    show(s, image)
+    assert s._overview.enter(room)
+    s.get_agent_from_room(room, force_mood=True)
+    op = s.op_data.operators["香草"]
+    op.lower_limit = 1
+    s.op_data.exhaust_agent = {op.name}
+    image[751:793, 239:565] = 0
+    mock_overview_mood(monkeypatch, 1, 7200)
+    image[307, 979:1095] = 137
+    image[307, 979:986] = 255
+    snapshot = Mock(side_effect=AssertionError("未开启实时心情计算"))
+    monkeypatch.setattr(s.op_data.mood_model, "snapshot", snapshot)
+    rows = s.get_agent_from_room(room, read_time_index=[0])
+    assert rows[0]["time"] == SAMPLED + timedelta(hours=2)
+    assert op.mood == pytest.approx(9 * 24 / 118)
+    snapshot.assert_not_called()
+    s.enter_room.assert_not_called()
 
 
 def test_overview_inputs_invalidate_frame_with_real_solver_methods(monkeypatch):
@@ -1559,7 +1851,7 @@ def test_first_green_card_preserves_occupancy(staff, monkeypatch, case):
 
 
 @pytest.mark.parametrize("rescue", ["off", "enabled", "resuming"])
-def test_startup_dispatch_gate_allows_ordinary_overview(staff, rescue):
+def test_startup_dispatch_gate_allows_overview(staff, rescue):
     from unittest.mock import call
 
     from arknights_mower.utils.csleep import MowerExit
@@ -1576,7 +1868,7 @@ def test_startup_dispatch_gate_allows_ordinary_overview(staff, rescue):
     s.enter_room.side_effect = MowerExit()
     with pytest.raises(MowerExit):
         s._read_agent_mood(rooms={"central"})
-    assert (call("infra_overview") in s.find.call_args_list) is (rescue == "off")
+    assert call("infra_overview") in s.find.call_args_list
     s.enter_room.assert_called_once_with("central")
 
 
@@ -1668,6 +1960,7 @@ def test_scrolling_name_matches_the_same_operator_in_both_lists(index):
     assert result.slots[0].mood == 23
     assert result.slots[0].seconds > 0
     assert screen.switch_names(image, "宿舍") == {"纯烬艾雅法拉"}
+    assert bool(screen.switch_snapshot(image, "宿舍")[1]) is (index >= 2)
 
 
 @pytest.mark.parametrize("second", ["clear", "changed", "invisible"])
@@ -1738,6 +2031,11 @@ def test_overview_reuses_only_identical_glyphs_and_clears_on_resource_reload(
     ],
 )
 def test_name_window_handles_different_font_sizes_and_full_suffixes(name, height):
+    for field in name_windows(name, height):
+        assert screen._resident_name(field) == name
+
+
+def name_windows(name, height):
     from arknights_mower.utils.character_recognize import OP_SELECT
 
     template = OP_SELECT[name]
@@ -1746,12 +2044,12 @@ def test_name_window_handles_different_font_sizes_and_full_suffixes(name, height
         template[y : y + h, x : x + w], None, fx=height / h, fy=height / h
     )
     end = max(0, text.shape[1] - 141)
-    for left in {0, end // 2, end}:
+    for left in (0, end // 2, end):
         field = np.full((42, 199, 3), 200, dtype=np.uint8)
         visible = text[:, left : left + 141]
         x0 = 5 if end else 7
         field[10 : 10 + height, x0 : x0 + visible.shape[1]][visible > 128] = 51
-        assert screen._resident_name(field) == name
+        yield field
 
 
 def test_indistinguishable_short_names_reject_the_reading(monkeypatch):
@@ -1864,7 +2162,8 @@ def test_duplicate_short_name_rejects_the_entire_reading():
 
 
 def _single_scrolling_resident(source, stale, reverse):
-    long = scrolling_row(2)[:, :199]
+    # 点击前用长名开头，切房后的旧名单仍覆盖滚到末尾的短名歧义。
+    long = scrolling_row(2 if reverse else 0)[:, :199]
     short = short_name_frame("艾雅法拉")[751:793, 40:239]
     if reverse:
         long, short = short, long
@@ -1924,6 +2223,281 @@ def test_work_switch_waits_for_residents_after_title_change(
     if updated:
         staff.recog.update.assert_called_once()
         assert session.read(2, True).slots[0].name == "香草"
+
+
+@pytest.mark.parametrize(
+    "previous", ["clear", "blank", "fading", "moved", "persistent", "still_fading"]
+)
+def test_dorm_waits_for_previous_name_before_tapping(staff, monkeypatch, previous):
+    source = frame("dorm")
+    first = source.copy()
+    if previous in ("fading", "still_fading"):
+        first[943:985, 40:239] = frame("fading_scroll")
+        assert screen.switch_names(first, "宿舍") is None
+    elif previous != "clear":
+        first[751:793, 40:239] = 200
+    show(staff, first)
+    session = staff._overview
+    session.room = "dormitory_2"
+    target = dorm_one(occupied=True)
+    target[751:895, 40:239] = frame("records")[751:895, 40:239]
+    target[895:985, 40:239] = frame("gold")[751:841, 40:239]
+    if previous == "moved":
+        source[120:390, 630:] = 190
+    staff.recog.update.side_effect = lambda: show(
+        staff, first if previous in ("persistent", "still_fading") else source
+    )
+
+    def tap(point, **kwargs):
+        assert screen.switch_names(staff.recog.img, "宿舍")
+        show(staff, target)
+
+    staff.tap = Mock(side_effect=tap)
+    if previous == "clear":
+        from arknights_mower.solvers import staffing_overview
+
+        monkeypatch.setattr(
+            staffing_overview, "needs_name_refresh", Mock(side_effect=AssertionError)
+        )
+    allowed = previous in ("clear", "blank", "fading")
+    assert session.enter("dormitory_1") is allowed
+    assert staff.recog.update.call_count == int(previous != "clear")
+    if not allowed:
+        staff.tap.assert_not_called()
+    else:
+        staff.tap.assert_called_once_with((720, 218), interval=0.4)
+        assert session.read(5, False).slots[0].name == "砾"
+
+
+@pytest.mark.parametrize("readback", [False, True])
+@pytest.mark.parametrize("phase", ["restart", "blank", "stuck", "moved"])
+def test_dorm_waits_for_scroll_restart_before_switching(staff, readback, phase):
+    from arknights_mower.utils.performance import PERFORMANCE_PRESETS
+
+    profile = PERFORMANCE_PRESETS["medium"]
+    staff._selection_profile_snapshot = profile
+    session = staff._overview
+    session.room, session.title, session.tab = "dormitory_1", "宿舍1", "rest"
+
+    def source(index):
+        image = frame("dorm")
+        image[847:889, 40:565] = scrolling_row(index)
+        return image
+
+    end = source(2)
+    ready = source(0)
+    frames = [end, source(4) if phase == "blank" else source(3)]
+    if phase == "moved":
+        ready[120:390, 630:] = 190
+    if readback:
+        initial = end.copy()
+        initial[440:600, 636:645] = 222
+        frames.insert(0, end)
+    else:
+        initial = end
+    show(staff, initial)
+    target = dorm_one(occupied=True)
+    target[751:895, 40:239] = frame("records")[751:895, 40:239]
+    target[895:985, 40:239] = frame("gold")[751:841, 40:239]
+
+    def tap(*args, **kwargs):
+        assert staff.recog.img is ready
+        show(staff, target)
+
+    staff.tap = Mock(side_effect=tap)
+    pending = iter(frames)
+    staff.recog.update.side_effect = lambda: show(
+        staff,
+        target
+        if staff.tap.called
+        else next(pending, end if phase == "stuck" else ready),
+    )
+    y = session.locate(readback=readback)
+    if phase in ("restart", "blank"):
+        assert y == 182
+        staff.tap.assert_called_once_with((720, 218), interval=0 if readback else 0.4)
+        assert session.read(5, False).slots[0].name == "砾"
+    else:
+        assert y is None
+        staff.tap.assert_not_called()
+    assert staff.recog.update.call_count < profile.transition_attempts
+
+
+@pytest.mark.parametrize("elapsed", [2.49, 2.55])
+def test_active_switch_includes_name_matching_in_deadline(staff, monkeypatch, elapsed):
+    from arknights_mower.solvers import staffing_overview
+    from arknights_mower.utils.performance import PERFORMANCE_PRESETS
+
+    staff._selection_profile_snapshot = PERFORMANCE_PRESETS["medium"]
+    monkeypatch.setattr(config, "screenshot_avg", 0)
+    clock = [0.0]
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: clock[0])
+    source, _, target = _work_switch_frames()
+    source[751:793, 40:565] = scrolling_row(2)
+    ready = source.copy()
+    ready[751:793, 40:565] = scrolling_row(0)
+    show(staff, source)
+
+    def capture():
+        clock[0] = 2.45
+        show(staff, ready)
+
+    def match(img, title, *, target):
+        if img is ready:
+            clock[0] = elapsed
+        return screen.switch_snapshot(img, title, target=target)
+
+    monkeypatch.setattr(staffing_overview, "switch_snapshot", match)
+    staff.recog.update.side_effect = capture
+    staff.tap = Mock(side_effect=lambda *a, **kw: show(staff, target))
+    session = staff._overview
+    session.room, session.title, session.tab = "room_2_2", "制造站2", "work"
+    assert session.locate() == (132 if elapsed < 2.5 else None)
+    assert staff.tap.call_count == int(elapsed < 2.5)
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_scroll_restart_rechecks_priority_only_before_submission(
+    staff, monkeypatch, submitted
+):
+    from arknights_mower.solvers import base_schedule
+    from arknights_mower.utils import operation_timing, scheduler_task
+
+    now = datetime.now()
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return now
+
+    monkeypatch.setattr(base_schedule, "datetime", Clock)
+    monkeypatch.setattr(scheduler_task, "datetime", Clock)
+    monkeypatch.setattr(operation_timing, "_work_durations", {})
+    room = "room_3_2"
+    staff.task.plan = {room: ["斯卡蒂"]}
+    staff.task.time = now
+    staff.op_data.overview_rooms.add(room)
+    budget = staff._arrangement_room_budget(room, staff.task.plan)
+    priority = SchedulerTask(
+        task_type=TaskTypes.RUN_ORDER,
+        time=now + budget + timedelta(seconds=16),
+        meta_data="room_1_1",
+    )
+    staff.tasks.append(priority)
+    assert not staff._defer_arrangement_for_priority_task(room, staff.task.plan)
+    source, _, target = _work_switch_frames()
+    source[751:793, 40:565] = scrolling_row(2)
+    ready = source.copy()
+    ready[751:793, 40:565] = scrolling_row(0)
+    show(staff, source)
+
+    def capture():
+        nonlocal now
+        now += timedelta(seconds=2)
+        show(staff, ready)
+
+    session = staff._overview
+    session.room = "room_1_2"
+    session.titles[room] = "制造站2"
+    staff.recog.update.side_effect = capture
+    staff.tap = Mock(side_effect=lambda *a, **kw: show(staff, target))
+    if submitted:
+        assert session.enter(room)
+        staff.tap.assert_called_once()
+    else:
+        assert staff._arrange_room({}, room, staff.task.plan) is False
+        staff.tap.assert_not_called()
+        staff.choose_agent.assert_not_called()
+        staff.enter_room.assert_not_called()
+        assert staff.tasks == [priority, staff.task]
+        assert staff.task.execution_retained
+        assert staff.task.plan == {room: ["斯卡蒂"]}
+        assert room in staff.op_data.overview_rooms
+
+
+@pytest.mark.parametrize(
+    "title,position,wait",
+    [("贸易站1", 3, True), ("贸易站1", 4, False), ("宿舍4", 4, True)],
+)
+def test_switch_waits_only_for_scroll_in_target_slots(staff, title, position, wait):
+    image = frame("dorm")
+    image[751:793, 40:239] = next(name_windows("麒麟R夜刀", 29))
+    top = 751 + (position - 1) * 48
+    image[top : top + 42, 40:565] = scrolling_row(2)
+    session = staff._overview
+    session.title = title
+    before = session._before_switch("控制中枢", {}, [(image, float("inf"))])
+    if wait:
+        assert before is None
+    else:
+        # 仍用上一间的完整名单排除尚未刷新的左栏。
+        assert before == screen.switch_names(image, "控制中枢")
+        assert {"麒麟R夜刀", "纯烬艾雅法拉"} <= before
+
+
+@pytest.mark.parametrize("phase", ["new", "held", "fading", "old", "other", "blank"])
+def test_alternating_long_names_only_allow_a_fresh_scroll_end(
+    staff, phase, monkeypatch
+):
+    from arknights_mower.solvers import staffing_overview
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls):
+            return SAMPLED
+
+    monkeypatch.setattr(staffing_overview, "datetime", Clock)
+    source, _, target = _work_switch_frames()
+    source[751:793, 40:239] = list(name_windows("缄默德克萨斯", 29))[-1]
+    source[799:841, 40:239] = next(name_windows("麒麟R夜刀", 29))
+    source[847:889, 40:565] = scrolling_row(1)
+    if phase == "held":
+        source[847:889, 40:565] = scrolling_row(2)
+    if phase == "other":
+        source[847:889, 40:239] = next(name_windows("焰狐龙梓兰", 29))
+    current = source.copy()
+    current[751:793, 40:239] = next(name_windows("缄默德克萨斯", 29))
+    current[847:889, 40:565] = scrolling_row(3 if phase == "fading" else 2)
+    if phase == "blank":
+        source[799:841, 40:239] = 200
+    assert screen._name_position(source[751:793, 40:239])[1]
+    show(staff, source)
+    staff.recog.capture_started_at = SAMPLED - timedelta(
+        seconds=0.8 if phase == "old" else 0.55
+    )
+
+    def capture():
+        show(staff, current)
+
+    staff.recog.update.side_effect = capture
+    staff.tap = Mock(side_effect=lambda *a, **kw: show(staff, target))
+    session = staff._overview
+    session.room, session.title, session.tab = "room_2_2", "制造站2", "work"
+    if phase in ("new", "blank"):
+        assert session.locate() == 132
+        staff.tap.assert_called_once_with((720, 168), interval=0.4)
+        staff.recog.update.assert_called_once()
+    else:
+        assert session.locate() is None
+        staff.tap.assert_not_called()
+
+
+@pytest.mark.parametrize("phase", [0, 1, 2])
+def test_work_switch_refreshes_only_at_scroll_end(staff, phase):
+    source, _, target = _work_switch_frames()
+    source[751:793, 40:565] = scrolling_row(phase)
+    show(staff, source)
+    ready = source.copy()
+    ready[751:793, 40:565] = scrolling_row(0)
+    staff.recog.update.side_effect = lambda: show(staff, ready)
+    staff.tap = Mock(side_effect=lambda *a, **kw: show(staff, target))
+    session = staff._overview
+    session.room = "room_1_2"
+    session.titles["room_2_2"] = "制造站2"
+    assert session.enter("room_2_2")
+    staff.tap.assert_called_once_with((720, 168), interval=0.4)
+    assert staff.recog.update.call_count == int(phase == 2)
+    assert session.read(2, True).slots[0].name == "香草"
 
 
 def test_work_switch_does_not_drop_unreadable_previous_resident(staff):
@@ -2615,20 +3189,26 @@ def occupied_training(staff):
 @pytest.mark.parametrize(
     "targets", [["桃金娘", "褐果"], ["Current", "褐果"], ["桃金娘", "Free"]]
 )
+@pytest.mark.parametrize("rescue", [False, True])
 def test_matching_training_slots_reuse_one_overview_read(
-    occupied_training, mastery, targets, monkeypatch
+    occupied_training, mastery, targets, monkeypatch, rescue
 ):
     from arknights_mower.solvers import mastery_reader
 
     s = occupied_training
     config.conf.enable_mastery = mastery
+    if rescue:
+        s.task = SchedulerTask()
+        s.task.emergency_staffing = True
+        s.emergency_state = {"phase": "staffing"}
+        show(s, idle_training_frame())
     s.task.plan = {"train": targets.copy()}
     s._read_arrangement_order_times = Mock()
     s.recog.update.side_effect = lambda: setattr(
         s.recog, "capture_started_at", datetime.now()
     )
     s._overview.training_idle = Mock(side_effect=AssertionError("重复检查地图"))
-    s._overview.read = Mock(wraps=s._overview.read)
+    s._overview._read_selected = Mock(wraps=s._overview._read_selected)
     s._overview.leave = Mock()
     s.choose_train = Mock()
     monkeypatch.setattr(
@@ -2638,8 +3218,8 @@ def test_matching_training_slots_reuse_one_overview_read(
     assert not s.task.plan
     assert s.op_data.get_current_room("train", True) == ["桃金娘", "褐果"]
     assert s.op_data.operators["褐果"].mood == 24
-    s._overview.read.assert_called_once_with(2, False)
-    s._overview.leave.assert_called_once_with()  # 整批换班结束才退出。
+    s._overview._read_selected.assert_called_once_with(2, False)
+    s._overview.leave.assert_not_called()  # 外层调度器接手当前页。
     s.enter_room.assert_not_called()
     s.choose_train.assert_not_called()
     s.tap_confirm.assert_not_called()
@@ -2725,13 +3305,19 @@ def test_training_uses_only_confirmed_idle_roster(occupied_training, missing):
     s.tap_confirm.assert_not_called()
 
 
+@pytest.mark.parametrize("rescue", [False, True])
 @pytest.mark.parametrize("slot", [0, 1])
-def test_training_shift_selects_and_verifies_each_physical_slot(staff, slot):
+def test_training_shift_selects_and_verifies_each_physical_slot(staff, slot, rescue):
     from arknights_mower.tests.training_selection_identity_tests import selection_frame
 
     s = staff
     del s.get_agent_from_room
     before, page = right_room("train")
+    if rescue:
+        s.task = SchedulerTask()
+        s.task.emergency_staffing = True
+        s.emergency_state = {"phase": "staffing"}
+        before = idle_training_frame()
     after = before.copy()
     top = 553 + 48 * slot
     after[top : top + 42, 40:239] = right_room("factory")[0][553:595, 40:239]
@@ -2863,13 +3449,16 @@ def test_card_scan_opens_overview_and_clears_the_selected_room(
 
 
 @pytest.mark.parametrize("emergency", [False, True])
-def test_startup_card_scan_stays_in_last_dorm(staff, emergency):
+@pytest.mark.parametrize("calculated", [False, True])
+def test_startup_card_scan_stays_in_last_dorm(staff, emergency, calculated):
+    config.conf.test_mood_calculation = calculated
     s = staff
     s._overview = None
     room = "dormitory_2"
     s._initial_mood_refresh_rooms = {room}
     s.op_data.plan[room] = [Room("Free", "", [])] * 5
-    s._initial_overview_moods = {}
+    if calculated:
+        s._initial_overview_moods = {}
     s._emergency_operation_fits = Mock(return_value=True)
     s._read_room_mood = Mock()
     show(s, idle_map())
@@ -2882,7 +3471,11 @@ def test_startup_card_scan_stays_in_last_dorm(staff, emergency):
         "infra_overview": (181, 186),
         "confirm_blue": True,
     }.get(key)
-    taps = {(181, 186): frame("dorm"), (1020, 515): page}
+    dorm = frame("dorm")
+    if emergency:
+        dorm[444:448, 946:1095] = (239, 114, 32)
+        dorm[448:560, 946:950] = (239, 114, 32)
+    taps = {(181, 186): dorm, (1188 if emergency else 1020, 515): page}
     s.tap = Mock(side_effect=lambda point, **kw: show(s, taps[point]))
     s.clear_agent_selection = Mock()
     s.agent_station_filter = Mock(return_value="全部")
@@ -2891,7 +3484,7 @@ def test_startup_card_scan_stays_in_last_dorm(staff, emergency):
     assert s._read_startup_moods(emergency=emergency)
     assert [call.args[0] for call in s.tap.call_args_list] == list(taps)
     s.clear_agent_selection.assert_called_once_with(room)
-    s.agent_station_filter.assert_any_call("全部")
+    s.agent_station_filter.assert_any_call("全部" if calculated else "未进驻")
     s.switch_arrange_order.assert_called_once_with("心情", room, True, refresh=False)
     s.enter_room.assert_not_called()
     s.tap_confirm.assert_not_called()
@@ -2936,6 +3529,65 @@ def test_work_dashes_keep_roster_but_do_not_invent_deadline(staff, monkeypatch, 
     with pytest.raises(RecognizeError, match="进房核对期限"):
         staff.get_agent_from_room(room, read_time_index=[2], force_mood=True)
     staff.enter_room.assert_called_once_with(room)
+
+
+@pytest.mark.parametrize("result", ["updated", "stale", "wrong_room", "readback"])
+def test_late_capture_can_confirm_switch_without_another_tap(
+    staff, monkeypatch, result
+):
+    from arknights_mower.solvers import staffing_overview
+
+    session = staff._overview
+    session.title, session.tab = "制造站2", "work"
+    source, stale, target = _work_switch_frames()
+    before = screen.switch_names(source, "制造站1")
+    clock = [0.0]
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: clock[0])
+
+    def capture():
+        assert clock[0] == 0
+        clock[0] = 15
+        show(
+            staff,
+            {"updated": target, "stale": stale, "readback": frame("dorm")}.get(
+                result, source
+            ),
+        )
+
+    staff.recog.start = capture
+    staff.tap = Mock()
+    if result == "readback":
+        session.title, session.tab = "宿舍1", "rest"
+        assert session._wait_selected(readback=True) is None
+    else:
+        assert session._wait_selected(before) == (132 if result == "updated" else None)
+    staff.tap.assert_not_called()
+    staff.recog.update.assert_not_called()
+
+
+def test_empty_dorm_verification_cannot_start_after_matching_deadline(
+    staff, monkeypatch
+):
+    from arknights_mower.solvers import staffing_overview
+
+    session = staff._overview
+    session.title, session.tab = "宿舍2", "rest"
+    img = frame("dorm")
+    clock = [0.0]
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        session, "_transition_observations", lambda **kw: iter([(img, 5.0), (img, 5.0)])
+    )
+    monkeypatch.setattr(staffing_overview, "switch_names", lambda *a: set())
+
+    def empty(*args):
+        clock[0] += 2.55
+        return False
+
+    monkeypatch.setattr(staffing_overview, "empty_room_card", empty)
+    session._verify_dorm_switch = Mock(return_value=420)
+    assert session._wait_selected(set()) is None
+    session._verify_dorm_switch.assert_not_called()
 
 
 def test_dorm_switch_allows_slow_roster_after_border_change(staff, monkeypatch):
@@ -3051,6 +3703,223 @@ def test_work_scroll_follows_actual_position_after_short_drag(staff):
     first, second = staff.swipe_noinertia.call_args_list
     assert first.args[1][1] < second.args[1][1] < -460
     staff.tap.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["xhigh", "high", "medium", "low"])
+@pytest.mark.parametrize(
+    "sample,room,title,agent",
+    [
+        ("dorm", "dormitory_2", "宿舍2", "伊桑"),
+        ("gold", "room_2_2", "制造站2", "香草"),
+    ],
+)
+@pytest.mark.parametrize("cards_delayed", [False, True])
+def test_overview_read_waits_for_same_room_border(
+    staff, monkeypatch, mode, sample, room, title, agent, cards_delayed
+):
+    from arknights_mower.solvers import staffing_overview
+    from arknights_mower.utils.performance import PERFORMANCE_PRESETS
+
+    profile = PERFORMANCE_PRESETS[mode]
+    staff._selection_profile_snapshot = profile
+    session = staff._overview
+    session.room, session.title = room, title
+    ready = frame(sample)
+    session.tab = screen.overview_tab(ready)
+    y = screen.cards(ready, session.tab)[title]
+    faded = ready.copy()
+    faded[y + 20 : y + 180, 636:645] = 222
+    initial = faded.copy()
+    if cards_delayed:
+        initial[120:, 636:] = 190
+    show(staff, initial)
+    staff.tap = Mock()
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: 0)
+    frames = iter([faded, ready])
+    staff.recog.update.side_effect = lambda: show(staff, next(frames, ready))
+    result = session.read(5, False)
+    assert result.slots[0].name == agent
+    assert [c.args[0] for c in staff.sleep.call_args_list] == [
+        profile.poll_interval
+    ] * 2
+    # 白框已就绪，直接复用当前帧。
+    assert session.read(5, False) == result
+    assert staff.recog.update.call_count == 2
+    staff.tap.assert_not_called()
+    staff.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("delayed", [False, True])
+def test_readback_from_other_dorm_still_waits_for_new_residents(staff, delayed):
+    session = staff._overview
+    session.room, session.title, session.tab = "dormitory_1", "宿舍1", "rest"
+    other = frame("dorm")
+    initial = other.copy()
+    if delayed:
+        initial[440:600, 636:645] = 222
+    show(staff, initial)
+    stale = dorm_one(occupied=True)
+    ready = stale.copy()
+    ready[751:895, 40:239] = frame("records")[751:895, 40:239]
+    ready[895:985, 40:239] = frame("gold")[751:841, 40:239]
+
+    # 另一间的白框亮起后才允许点目标。白框切换后，左栏仍有一帧旧名单。
+    def tap(point, **kwargs):
+        assert screen.selected(staff.recog.img, "宿舍2", 420)
+        assert point == (720, 218)
+        show(staff, stale)
+
+    staff.tap = Mock(side_effect=tap)
+    frames = iter([stale, ready])
+    staff.recog.update.side_effect = lambda: show(
+        staff, next(frames, ready) if staff.tap.called else other
+    )
+    assert session.read(5, False).slots[0].name == "砾"
+    staff.tap.assert_called_once()
+    staff.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("recovered", [True, False])
+def test_late_other_dorm_waits_one_frame_for_faded_name(staff, recovered):
+    session = staff._overview
+    session.room, session.title, session.tab = "dormitory_1", "宿舍1", "rest"
+    other = frame("dorm")
+    blank = other.copy()
+    blank[751:793, 40:239] = 200
+    initial = blank.copy()
+    initial[440:600, 636:645] = 222
+    show(staff, initial)
+    target = dorm_one(occupied=True)
+    target[751:895, 40:239] = frame("records")[751:895, 40:239]
+    target[895:985, 40:239] = frame("gold")[751:841, 40:239]
+    frames = iter([blank, other if recovered else blank, target])
+    staff.recog.update.side_effect = lambda: show(staff, next(frames))
+    staff.tap = Mock()
+    result = session.read(5, False)
+    if recovered:
+        assert result.slots[0].name == "砾"
+        staff.tap.assert_called_once_with((720, 218), interval=0)
+        staff.enter_room.assert_not_called()
+    else:
+        assert result is None
+        staff.tap.assert_not_called()
+        staff.enter_room.assert_called_once_with("dormitory_1")
+
+
+@pytest.mark.parametrize("limit", ["attempts", "deadline"])
+def test_late_other_dorm_needs_time_for_readback(staff, monkeypatch, limit):
+    from arknights_mower.solvers import staffing_overview
+    from arknights_mower.utils.performance import PERFORMANCE_PRESETS
+
+    profile = PERFORMANCE_PRESETS["high"]
+    staff._selection_profile_snapshot = profile
+    monkeypatch.setattr(config, "screenshot_avg", 0)
+    clock = [0.0]
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: clock[0])
+    other = frame("dorm")
+    initial = other.copy()
+    initial[440:600, 636:645] = 222
+    show(staff, initial)
+    session = staff._overview
+    session.room, session.title, session.tab = "dormitory_1", "宿舍1", "rest"
+
+    def advance():
+        if limit == "deadline":
+            clock[0] = profile.transition_timeout - profile.poll_interval / 2
+        elif staff.recog.update.call_count < profile.transition_attempts - 1:
+            return
+        show(staff, other)
+
+    staff.tap = Mock()
+    staff.recog.update.side_effect = advance
+    assert session.read(5, False) is None
+    assert staff.recog.update.call_count == (
+        1 if limit == "deadline" else profile.transition_attempts - 1
+    )
+    staff.tap.assert_not_called()
+    staff.enter_room.assert_called_once_with("dormitory_1")
+
+
+def test_missing_border_never_authorizes_same_room_read(staff, monkeypatch):
+    from arknights_mower.solvers import staffing_overview
+
+    session = staff._overview
+    session.room, session.title, session.tab = "dormitory_2", "宿舍2", "rest"
+    image = frame("dorm")
+    image[440:600, 636:645] = 222
+    show(staff, image)
+    staff.tap = Mock()
+    monkeypatch.setattr(staffing_overview, "monotonic", lambda: 0)
+    staff.back.side_effect = lambda *a, **kw: show(staff, np.zeros_like(image))
+    assert session.read(5, False) is None
+    assert (
+        staff.recog.update.call_count
+        == staff.performance_profile.transition_attempts - 1
+    )
+    staff.tap.assert_not_called()
+    staff.enter_room.assert_called_once_with("dormitory_2")
+
+
+@pytest.mark.parametrize(
+    "room,slot", [("dormitory_2", None), ("room_1_2", None), ("train", 0), ("train", 1)]
+)
+@pytest.mark.parametrize(
+    "state", ["fading", "retry", "returned", "popup", "wrong_role"]
+)
+def test_overview_confirmation_follows_current_page(staff, room, slot, state):
+    from arknights_mower.tests.training_selection_identity_tests import selection_frame
+
+    del staff.tap_confirm
+    session = staff._overview
+    session.room = room
+    session.title, overview, count = {
+        "train": ("训练室", right_room("train")[0], 2),
+        "room_1_2": ("制造站1", frame("records"), 3),
+        "dormitory_2": ("宿舍2", frame("dorm"), 5),
+    }[room]
+    session.tab = "rest" if room == "dormitory_2" else "work"
+    staff.task.mood_physical_started = True
+    button = "confirm_train" if slot == 1 else "confirm_blue"
+    selection = selection_frame("trainee_open" if slot == 1 else "support_open")
+    # 普通模板连续两帧命中。只有确认按钮仍静止且岗位一致时才补点。
+    transition = {
+        "fading": selection_frame("blurred"),
+        "retry": selection,
+        "returned": overview,
+        "popup": selection_frame("popup"),
+        "wrong_role": selection_frame("support_open" if slot == 1 else "trainee_open"),
+    }[state]
+    frames = iter([selection, transition, transition, overview])
+
+    def advance(*args, **kwargs):
+        show(staff, next(frames, overview))
+
+    def find(key, **kwargs):
+        if state == "wrong_role" and staff.recog.img is transition:
+            return (1653, 1015) if key in ("confirm_blue", "confirm_train") else None
+        if (
+            key == "arrange_confirm"
+            and state == "popup"
+            and staff.recog.img is transition
+        ):
+            return (1280, 1070)
+        if key == button and (staff.recog.img is not overview or state == "returned"):
+            return (1653, 1015)
+        return None
+
+    staff.recog.update.side_effect = advance
+    staff.tap = Mock(side_effect=advance)
+    staff.find.side_effect = find
+    clicked = staff.tap_confirm(room, training_slot=slot)
+    assert clicked and staff.recog.img is overview
+    assert staff.tap.call_count == 1 + int(state in ("retry", "popup"))
+    if state == "popup":
+        assert staff.tap.call_args.args[0] == (1280, 1070)
+    if state == "returned":
+        staff.sleep.assert_not_called()
+    assert session.read(count, False)
+    staff.enter_room.assert_not_called()
+    staff.back.assert_not_called()
 
 
 @pytest.mark.parametrize("delay", [0, 1, 3, None])
@@ -3217,13 +4086,19 @@ def idle_training_frame():
     "case",
     ["idle", "dark", "unconfirmed", "unreadable", "pending", "protected", "stale"],
 )
+@pytest.mark.parametrize("calculated", [False, True])
+@pytest.mark.parametrize("rescue", [False, True])
 def test_initial_training_overview_preserves_detailed_checks(
-    occupied_training, monkeypatch, mastery, case
+    occupied_training, monkeypatch, mastery, case, calculated, rescue
 ):
     from arknights_mower.solvers import mastery_reader
 
     s = occupied_training
     config.conf.enable_mastery = mastery
+    config.conf.test_mood_calculation = calculated
+    config.conf.automatic_rescue_enable = rescue
+    s._emergency_startup_pending = rescue
+    s._emergency_save = Mock()
     s.defer_backup_plan_until_mood_read = True
     s._initial_mood_refresh_rooms = {"train"}
     s.op_data.facility_levels["train"] = 3
@@ -3241,7 +4116,10 @@ def test_initial_training_overview_preserves_detailed_checks(
         monkeypatch.setattr(mastery_reader, "PROTECT_OPERATORS", ("桃金娘",))
     show(s, image)
     if case == "stale":
-        s.op_data.mood_model.observe("褐果", 3, SAMPLED + timedelta(seconds=2))
+        if not calculated:
+            s.op_data.mood_model = Mock(at=SAMPLED + timedelta(seconds=2))
+        else:
+            s.op_data.mood_model.observe("褐果", 3, SAMPLED + timedelta(seconds=2))
     else:
         s.recog.capture_started_at = datetime.now()
     detailed = mastery_reader.RoomState("waiting_collect", slots_reliable=True)
@@ -3251,6 +4129,8 @@ def test_initial_training_overview_preserves_detailed_checks(
     monkeypatch.setattr(mastery_reader, "reconcile_short", reconcile)
     direct = (
         case in ("dark", "unreadable", "stale")
+        or rescue
+        and case == "unconfirmed"
         or mastery
         and case in ("unconfirmed", "pending", "protected")
     )
@@ -3268,6 +4148,8 @@ def test_initial_training_overview_preserves_detailed_checks(
         assert s.op_data.get_current_room("train", True) == ["桃金娘", "褐果"]
         assert s.op_data.operators["褐果"].mood == 24
         assert s.last_train_mood_read
+    if rescue and not direct:
+        assert s.train_room_state.slots_reliable
     if mastery:
         reconcile.assert_called_once_with(s, s.train_room_state, defer_collect=False)
         assert s.train_room_state.state == ("waiting_collect" if direct else "empty")
@@ -3290,7 +4172,7 @@ def test_overview_idle_training_checks_both_fixed_slots(symbols, occupied, valid
     image = idle_training_frame()
     _show_slot_centers(image, 490, symbols)
     slots = tuple(screen.Slot("桃金娘" if named else "") for named in occupied)
-    assert screen.idle_training_slots(image, 490, slots) is valid
+    assert screen.training_slots_match(image, 490, slots) is valid
 
 
 def test_overview_yield_keeps_pending_training_and_reuses_confirmed_read(
@@ -3321,12 +4203,18 @@ def test_overview_yield_keeps_pending_training_and_reuses_confirmed_read(
     s.enter_room.assert_not_called()
 
 
+@pytest.mark.parametrize("rescue", [False, True])
 def test_initial_overview_yields_when_order_approaches_between_rooms(
-    work_layout, monkeypatch
+    work_layout, monkeypatch, rescue
 ):
     from arknights_mower.solvers import base_schedule
 
     s = work_layout
+    if rescue:
+        config.conf.automatic_rescue_enable = True
+        s._emergency_startup_pending = True
+        s._emergency_save = Mock()
+    rooms = {"central", "meeting"} if rescue else {"central", "meeting", "train"}
 
     class Clock(datetime):
         at = SAMPLED
@@ -3347,7 +4235,7 @@ def test_initial_overview_yields_when_order_approaches_between_rooms(
     s.tasks = [order]
     s._overview.training_idle = Mock(return_value=True)
     s._overview.enter = Mock(return_value=True)
-    s._overview.read_idle_training = Mock(return_value=None)
+    s._overview.read_training = Mock(return_value=None)
     s.back_to_infrastructure = Mock()
     reads = []
 
@@ -3358,11 +4246,166 @@ def test_initial_overview_yields_when_order_approaches_between_rooms(
 
     s._read_room_mood = read
     for _ in range(2):
-        assert s._read_agent_mood(rooms={"central", "meeting", "train"}) is False
+        assert s._read_agent_mood(rooms=rooms.copy()) is False
         assert reads == ["central"]
         assert "train" in s._initial_mood_refresh_rooms
         assert s.tasks == [order] and order.time == SAMPLED + timedelta(seconds=70)
-    s._overview.read_idle_training.assert_not_called()
+    s._overview.read_training.assert_not_called()
     s.tasks.clear()
     assert s._read_agent_mood(rooms={"central", "meeting"}) is None
     assert reads == ["central", "meeting"]
+    if rescue:
+        assert s._emergency_save.call_count == 2
+
+
+def active_training_frame():
+    from arknights_mower.utils.image import loadres
+
+    img = idle_training_frame()
+    for x in (1020, 1188):
+        img[525:636, x - 85 : x + 85] = 124
+    label = loadres("training_active", gray=True)
+    img[624:653, 1153:1241] = label[:, :, None]
+    return img
+
+
+@pytest.mark.parametrize("active", [False, True])
+@pytest.mark.parametrize("calculated", [False, True])
+def test_rescue_training_recheck_holds_both_slots_until_idle(
+    occupied_training, active, calculated, monkeypatch
+):
+    from arknights_mower.solvers import mastery_reader
+
+    s = occupied_training
+    config.conf.test_mood_calculation = calculated
+    s.emergency_state = {"phase": "recovering", "training_recheck_pending": True}
+    s._overview.training_idle = Mock(return_value=not active)
+    show(s, active_training_frame() if active else idle_training_frame())
+    s.recog.capture_started_at = datetime.now()
+    panel = Mock(side_effect=AssertionError("救急复查无需进房"))
+    monkeypatch.setattr(mastery_reader, "read_room_state", panel)
+    s._emergency_recheck_training(s._overview)
+    assert s.train_room_state.locked is active
+    assert s.train_room_state.slots_reliable
+    assert ("training_recheck_pending" in s.emergency_state) is active
+    assert s.op_data.get_current_room("train", True) == ["桃金娘", "褐果"]
+    panel.assert_not_called()
+    s.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("target", ["train", "central"])
+@pytest.mark.parametrize("mastery", [True, False])
+def test_rescue_never_moves_active_training_occupants(
+    occupied_training, target, mastery
+):
+    s = occupied_training
+    config.conf.enable_mastery = mastery
+    plan = {target: ["桃金娘", "余"] if target == "train" else ["褐果"]}
+    s.task = SchedulerTask(task_plan=plan)
+    s.task.emergency_staffing = True
+    s.tasks = [s.task]
+    s.emergency_state = {"phase": "staffing", "staffing_plan": {}}
+    s._overview.training_idle = Mock(return_value=False)
+    s._overview.leave = Mock()
+    s._read_arrangement_order_times = Mock()
+    s.choose_train = Mock()
+    show(s, active_training_frame())
+    s.recog.capture_started_at = datetime.now()
+    s.agent_arrange(plan)
+    assert s.train_room_state.locked
+    assert s.emergency_state["training_recheck_pending"] == (
+        {("train", 1): "余"} if target == "train" else {("central", 0): "褐果"}
+    )
+    s.enter_room.assert_not_called()
+    s.choose_train.assert_not_called()
+    s.choose_agent.assert_not_called()
+    s.tap_confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_manual_rescue_checks_real_timer_for_scheduled_trainee(
+    occupied_training, monkeypatch, conflict
+):
+    from arknights_mower.utils import mastery_support_data
+
+    s = occupied_training
+    config.conf.enable_mastery = False
+    check = Mock(return_value="冲突" if conflict else None)
+    monkeypatch.setattr(mastery_support_data, "trainee_schedule_conflict", check)
+    show(s, active_training_frame())
+    s.recog.capture_started_at = datetime.now()
+    result = s._overview.read_training(False, rescue=True)
+    check.assert_called_once_with("褐果", allow_replacements=False)
+    if conflict:
+        assert result is None
+    else:
+        assert result[0].locked and result[0].train_slot == "褐果"
+
+
+def test_recent_training_read_does_not_move_map(occupied_training):
+    s = occupied_training
+    config.conf.test_mood_calculation = False
+    s.last_train_mood_read = datetime.now()
+    s._overview.training_idle = Mock()
+    s._read_agent_mood(rooms={"train"})
+    s._overview.training_idle.assert_not_called()
+    s.enter_room.assert_not_called()
+
+
+@pytest.mark.parametrize("mastery", [True, False])
+@pytest.mark.parametrize("case", ["unchanged", "changed", "unreadable"])
+def test_rescue_training_retention_requires_both_live_slots(
+    occupied_training, mastery, case
+):
+    s = occupied_training
+    config.conf.enable_mastery = mastery
+    image = idle_training_frame()
+    if case == "changed":
+        image[601:643, 40:239] = right_room("factory")[0][553:595, 40:239]
+    elif case == "unreadable":
+        image[525:636, 1114] = 123
+    show(s, image)
+    s.recog.capture_started_at = datetime.now()
+    s._overview.training_idle = Mock(
+        side_effect=AssertionError("原位核对不应重复查看地图")
+    )
+    s._overview.leave = Mock()
+    result, _ = s._overview.rescue_training(["Current", "褐果"])
+    if case == "unchanged":
+        assert result.state == "empty"
+        s._overview.leave.assert_not_called()
+    else:
+        assert result is None
+        s._overview.leave.assert_called_once()
+    s.tap_confirm.assert_not_called()
+
+
+@pytest.mark.parametrize("missing", ["label", "edge", "mastery", "conflict"])
+def test_rescue_rechecks_incomplete_training_on_panel(
+    occupied_training, missing, monkeypatch
+):
+    from arknights_mower.solvers import mastery_reader
+
+    s = occupied_training
+    s._overview.training_idle = Mock(return_value=False)
+    s._overview.leave = Mock(side_effect=lambda: setattr(s._overview, "room", None))
+    s.back_to_infrastructure = Mock()
+    s.emergency_state = {"phase": "recovering", "training_recheck_pending": True}
+    image = active_training_frame()
+    if missing == "label":
+        image[624:653, 1153:1241] = 100
+    elif missing == "edge":
+        image[525:636, 1114] = 255
+    elif missing == "conflict":
+        image[601:643, 40:239] = 200
+    show(s, image)
+    s.recog.capture_started_at = datetime.now()
+    if missing == "mastery":
+        assert s._overview.read_training(False, rescue=True) is None
+        return
+    panel = Mock(return_value=mastery_reader.RoomState("waiting_collect"))
+    monkeypatch.setattr(mastery_reader, "read_room_state", panel)
+    s._emergency_recheck_training(s._overview)
+    panel.assert_called_once_with(s, observe_only=True)
+    assert s.emergency_state["training_recheck_pending"]
+    s.enter_room.assert_called_once_with("train", max_attempts=1)

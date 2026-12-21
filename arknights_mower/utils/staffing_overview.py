@@ -20,6 +20,7 @@ from arknights_mower.utils.plan import RIGHT_SIDE_ROOM_CAPACITY
 from arknights_mower.utils.resource_pkg import register_resource_reload
 
 _LONG_NAME_WIDTH = 130
+_MOOD_PER_PIXEL = 24 / 118
 _COLORS = {"制造站": (255, 204, 0), "贸易站": (51, 204, 255), "发电站": (204, 255, 102)}
 # 按进驻总览的设施顺序排列。带图标的房间字模只取名称，宿舍还要去掉楼层前缀 B。
 _FACILITIES = {
@@ -66,6 +67,7 @@ class Slot:
     mood: int | None = None
     seconds: int | None = None
     bar_mood: float | None = field(default=None, compare=False)
+    work_rate_sample: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -117,11 +119,31 @@ def _slot_lock(gray):
     )
 
 
+def dorm_selection_x(img, y):
+    """点击橙框会进入锁定编辑，普通选人只点没有橙框的床位。"""
+    for x in range(1020, 1693, 168):
+        # 同时检查上沿和左沿，排除干员立绘的橙色区域。
+        card = img[y + 21 : y + 148, x - 77 : x + 60]
+        top = cv2.inRange(card[:9, 17:], (185, 75, 0), (255, 155, 85))
+        if np.count_nonzero(top) < 180:
+            return x
+        side = cv2.inRange(card[17:, :9], (185, 75, 0), (255, 155, 85))
+        if np.count_nonzero(side) < 165:
+            return x
+    return None
+
+
+def _facility_key(title):
+    if title in FACILITY_ORDER:
+        return _FACILITIES[title.rstrip("123456789")][0]
+    return None
+
+
 def empty_room_card(img, title, y):
     """左栏名单为空时，用目标卡片核实所有开放岗位。"""
-    if title not in FACILITY_ORDER:
+    key = _facility_key(title)
+    if key is None:
         return False
-    key = _FACILITIES[title.rstrip("123456789")][0]
     capacity = _SLOT_LIMITS[key]
     locked = False
     for i in range(capacity):
@@ -136,8 +158,8 @@ def empty_room_card(img, title, y):
     return True
 
 
-def idle_training_slots(img, y, slots):
-    """按协助位、训练位分别核对空岗加号或空闲卡片的两条亮边。"""
+def training_slots_match(img, y, slots, *, active=False):
+    """分别核对两个岗位的加号和边框，训练中两岗都显示暗边。"""
     if len(slots) != 2:
         return False
     for x, slot in zip((1020, 1188), slots):
@@ -147,12 +169,31 @@ def idle_training_slots(img, y, slots):
             if not plus:
                 return False
             continue
-        # 训练中两张卡片都会变暗，边线亮度约 125。不能从文字缺失推断空闲。
-        if plus or any(
-            edge.mean(axis=0).max() < 215 for edge in (gray[:, 9:14], gray[:, 157:162])
-        ):
+        if plus:
             return False
+        for edge in (gray[:, 9:14], gray[:, 157:162]):
+            brightness = edge.mean(axis=0).max()
+            if active:
+                if not 95 <= brightness <= 155:
+                    return False
+            elif brightness < 215:
+                return False
     return True
+
+
+def training_active(img, y):
+    """只从右侧训练位的“训练中”字模确认忙碌，暗边本身不能证明正在训练。"""
+    try:
+        label = loadres("training_active", gray=True)
+    except (KeyError, OSError, cv2.error):
+        return False
+    if label is None or label.shape != (29, 88) or not np.ptp(label):
+        return False
+    crop = img[y + 128 : y + 170, 1147:1247]
+    if crop.shape[:2] != (42, 100):
+        return False
+    ink = cv2.inRange(cv2.cvtColor(crop, cv2.COLOR_RGB2GRAY), 165, 255)
+    return cv2.matchTemplate(ink, label, cv2.TM_CCOEFF_NORMED).max() >= 0.8
 
 
 def training_idle_on_map(img):
@@ -343,6 +384,10 @@ def selection_title(img):
 
 
 def _resident_name(field):
+    return _name_position(field)[0]
+
+
+def _name_position(field):
     """总览只显示 141 像素宽的姓名。长名按可见字形在完整模板中横向定位。"""
     from arknights_mower.utils.character_recognize import OP_SELECT
 
@@ -351,20 +396,22 @@ def _resident_name(field):
         # 姓名淡出时左侧阴影可能比笔画还深。先去掉渐变背景，不能放大空白处的噪点。
         strokes = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((7, 7), np.uint8))
         if strokes.max() < 20:
-            return ""
+            return "", False
         gray = 255 - cv2.normalize(strokes, None, 0, 255, cv2.NORM_MINMAX)
     gray = gray[:, 5:146]
     _, ink = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY_INV | cv2.THRESH_OTSU)
     left, top, width, height = cv2.boundingRect(ink)
     if not 18 <= height <= 33 or top == 0 or top + height >= len(ink):
-        return ""
+        return "", False
     # 四个汉字约 122 像素。两端的残笔也计入宽度，不能先裁出能匹配短名的部分。
     if width < _LONG_NAME_WIDTH:
         # 静止姓名从左侧留白后开始，右侧也必须留白。
         if not 0 < left <= 7 or left + width >= ink.shape[1]:
-            return ""
+            return "", False
         sample = ink[top : top + height, left : left + width]
-        return _match_short_name(sample.shape, sample.tobytes(), tuple(OP_SELECT))
+        return _match_short_name(
+            sample.shape, sample.tobytes(), tuple(OP_SELECT)
+        ), False
     # 滚动窗口两端可能截断笔画。模板按可见字高缩放，保留一像素高度误差。
     sample = ink[top : top + height, 2:-2]
     return _match_scrolling_name(sample.shape, sample.tobytes(), tuple(OP_SELECT))
@@ -416,13 +463,14 @@ def _match_scrolling_name(shape, pixels, names):
     sample = np.frombuffer(pixels, np.uint8).reshape(shape)
     height = shape[0]
     best = runner_up = 0
-    result = ""
+    result = "", False
     for name in names:
         template = OP_SELECT[name]
         x, y, w, h = cv2.boundingRect(template)
         if not h:
             continue
         score = 0
+        at_end = False
         for target in (height - 1, height, height + 1):
             scale = target / h
             if w * scale < sample.shape[1] - 2:
@@ -431,14 +479,17 @@ def _match_scrolling_name(shape, pixels, names):
                 template[y : y + h, x : x + w], None, fx=scale, fy=scale
             )
             padded = cv2.copyMakeBorder(scaled, 2, 2, 5, 5, cv2.BORDER_CONSTANT)
-            score = max(
-                score, cv2.matchTemplate(padded, sample, cv2.TM_CCORR_NORMED).max()
-            )
+            scores = cv2.matchTemplate(padded, sample, cv2.TM_CCORR_NORMED)
+            _, peak, _, (offset, _) = cv2.minMaxLoc(scores)
+            if peak > score:
+                score = peak
+                # 字模右侧补了 5 像素，样本右侧裁掉 2 像素。末字滚进窗口后即将淡出。
+                at_end = scores.shape[1] - 1 - offset <= 7 and offset > 7
         if score > best:
-            result, runner_up, best = name, best, score
+            result, runner_up, best = (name, at_end), best, score
         else:
             runner_up = max(runner_up, score)
-    return result if best >= 0.80 and best - runner_up >= 0.08 else ""
+    return result if best >= 0.80 and best - runner_up >= 0.08 else ("", False)
 
 
 @register_resource_reload
@@ -451,30 +502,47 @@ def clear_overview_templates():
     _match_scrolling_name.cache_clear()
 
 
+def _faded_name(img, y):
+    # 空位的“未进驻”为浅色。姓名淡出时，残留笔画会比同一行的心情数字浅。
+    mood_min = int(img[y : y + 42, 239:362].min())
+    return mood_min <= 105 and img[y : y + 42, 40:239].min() > min(105, mood_min + 25)
+
+
 def needs_name_refresh(img, title):
-    for y in _slot_tops(title):
-        # 姓名消失时心情数字仍为深色，空位的“未进驻”为浅色。
-        if img[y : y + 42, 239:362].min() > 105:
-            continue
-        field = img[y : y + 42, 40:239]
-        if field.min() > 105 and not _resident_name(field):
-            return True
-    return False
+    return any(
+        _faded_name(img, y) and not _resident_name(img[y : y + 42, 40:239])
+        for y in _slot_tops(title)
+    )
 
 
 def switch_names(img, title):
     """仅用于判断左栏名单是否已随设施切换，不能作为实际驻员。"""
+    return switch_snapshot(img, title)[0]
+
+
+def switch_snapshot(img, title, *, target=None):
+    """返回完整旧名单，并按岗位记录已到末尾和未到末尾的姓名。"""
     from arknights_mower.utils.character_recognize import OP_SELECT
 
     names = set()
-    for y in _slot_tops(title):
+    ending = set()
+    before_end = set()
+    # 只有同一行会受姓名淡出影响。例如从中枢切到贸易站时，不必等后两行。
+    capacity = _SLOT_LIMITS.get(_facility_key(target), 5)
+    for index, y in enumerate(_slot_tops(title)):
         field = img[y : y + 42, 40:239]
         if field.min() > 105 and img[y : y + 42, 239:362].min() > 105:
             continue
         # 姓名淡出时不能跳过这个岗位，否则旧名单也可能被当成空房。
-        name = _resident_name(field)
+        name, at_end = _name_position(field)
         if not name:
-            return None
+            # 整份名单失效。仍记录其他行的位置，供下一帧判断滚动进度。
+            names = None
+            continue
+        if index < capacity:
+            (ending if at_end else before_end).add((y, name))
+        if names is None:
+            continue
         names.add(name)
         # 标题和白框可能先于名单更新。长名滚到只剩短名时，仍可能是上一间的干员。
         names.update(
@@ -484,7 +552,12 @@ def switch_names(img, title):
             and name in other
             and cv2.boundingRect(glyph)[2] >= _LONG_NAME_WIDTH
         )
-    return names
+    return names, ending, before_end
+
+
+def just_reached_scroll_end(previous, img, ending):
+    """同一行的同一人刚到末尾，且姓名尚未淡出。"""
+    return ending <= previous and not any(_faded_name(img, y) for y, _ in ending)
 
 
 def _slot(row, dorm):
@@ -526,22 +599,31 @@ def card_product(img, title, y):
     return products.get(label)
 
 
-def _dorm_bar_mood(img, y, index):
-    # 白条和灰底共 116 像素。略过两端图标与边框，遮挡、整条同色均不测速。
+def _bar_mood(img, y, index, *, work=False):
+    # 1080p 下全长约 118 像素。图标盖住开头约 2 像素，另跳过 2 像素边缘。
     row = y + 175
-    # 屏幕底部的心情统计和干员休整按钮覆盖后三床，白色图案也可能形似短条。
-    if index >= 2 and row >= 940:
-        return None
+    # 宿舍底部的心情统计和休整按钮可能遮住后三床。
+    if index >= 2:
+        if not work and row >= 940:
+            return None
+        # 工作区第三岗可能被停工提示遮住，队列轮换按钮只影响后两岗。
+        if work and row >= (980 if index == 2 else 960):
+            return None
     x = 981 + index * 168
-    line = img[row, x : x + 112, 1]
-    edge = int(np.count_nonzero(line > 195))
-    if not 2 <= edge <= 110:
+    line = img[row, x : x + (114 if work else 112), 1]
+    # 工作区的白色卡框会照亮灰底，仍须看见连续白条和灰底。
+    edge = int(np.count_nonzero(line > (220 if work else 195)))
+    if work and edge == len(line):
+        return 24.0
+    if work and edge == len(line) - 1 and 110 <= line[-1] <= 205:
+        return 24 - _MOOD_PER_PIXEL
+    if not 2 <= edge <= len(line) - 2:
         return None
     if line[: edge - 1].min() < 220 or not np.all(
-        (line[edge + 1 :] >= 110) & (line[edge + 1 :] <= 165)
+        (line[edge + 1 :] >= 110) & (line[edge + 1 :] <= (205 if work else 165))
     ):
         return None
-    return (edge + 2) * 24 / 116
+    return (edge + 4) * _MOOD_PER_PIXEL
 
 
 def read_overview(
@@ -552,6 +634,7 @@ def read_overview(
     length,
     *,
     need_product=False,
+    work_bars=False,
 ):
     dorm = title.startswith("宿舍")
     if not isinstance(captured_at, datetime) or not selected(img, title, y):
@@ -566,6 +649,18 @@ def read_overview(
             if i >= length or slot.name in names:
                 return None
             names.add(slot.name)
+            if work_bars and not dorm and 0 < slot.mood < 24:
+                bar = _bar_mood(img, y, i, work=True)
+                # 23 点时条形可能全白。按少一像素保守估计，缺少分界不能测速。
+                if bar == 24 and slot.mood == 23:
+                    slot = replace(slot, bar_mood=24 - _MOOD_PER_PIXEL)
+                elif (
+                    bar is not None
+                    and slot.mood - _MOOD_PER_PIXEL <= bar < slot.mood + 1
+                ):
+                    slot = replace(
+                        slot, bar_mood=max(slot.mood, bar), work_rate_sample=True
+                    )
         slots.append(slot)
     if title == "回收站" and length == 2 and not slots[1].name:
         # 一级回收站也会列出五行。第二岗无人时用设施等级的第二格核实岗位已开放。
@@ -583,5 +678,5 @@ def read_overview(
     if rate and sum(bool(s.seconds) and s.name != "菲亚梅塔" for s in slots) >= 2:
         for i, slot in enumerate(slots):
             if slot.seconds and slot.name != "菲亚梅塔":
-                slots[i] = replace(slot, bar_mood=_dorm_bar_mood(img, y, i))
+                slots[i] = replace(slot, bar_mood=_bar_mood(img, y, i))
     return OverviewReading(tuple(slots[:length]), captured_at, product, rate)
