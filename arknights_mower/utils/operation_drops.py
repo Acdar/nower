@@ -94,11 +94,8 @@ def _read_icon(image, left, templates):
     return scores[0][1]
 
 
-def _read_quantity(image, left):
-    # Search the complete count band, including leading digits of 4/5-digit
-    # rewards. Fixed narrow OCR crops can silently drop an isolated prefix.
-    region = image[588:624, left + 15 : left + 130]
-    white = cv2.inRange(region, (190, 190, 190), (255, 255, 255))
+def _read_quantity_at_threshold(region, threshold):
+    white = cv2.inRange(region, (threshold, threshold, threshold), (255, 255, 255))
     contours, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     glyphs = sorted(
         (x, y, width, height)
@@ -142,6 +139,19 @@ def _read_quantity(image, left):
         return None
     quantity = int(text)
     return quantity if 0 < quantity <= 99999 else None
+
+
+def _read_quantity(image, left):
+    # Search the complete count band, including leading digits of 4/5-digit
+    # rewards. Fixed narrow OCR crops can silently drop an isolated prefix.
+    # Fall back to a slightly lower white threshold when 720p downscaling
+    # softens thin curved digit bridges (e.g. '6') below 190.
+    region = image[588:624, left + 15 : left + 130]
+    for threshold in (190, 170):
+        quantity = _read_quantity_at_threshold(region, threshold)
+        if quantity is not None:
+            return quantity
+    return None
 
 
 def read_operation_drops(image, stage_id=None):
