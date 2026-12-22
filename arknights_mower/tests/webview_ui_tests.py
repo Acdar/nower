@@ -354,7 +354,7 @@ class TestWindowInstanceControls(unittest.TestCase):
                     wait_for_startup=wait_for_startup,
                 )
             except SystemExit as exit:
-                self.assertIsNone(exit.code)
+                self.assertEqual(exit.code, 0)
             self.assertFalse((Path(directory) / "instances.json").exists())
             return webview.create_window, start, browser, window, shell
 
