@@ -161,16 +161,19 @@ def read_operation_drops(image, stage_id=None):
     slots = _slot_positions(frame)
     if slots is None:
         return None
-    templates = _templates(str(_icon_directory()))
-    if not templates:
-        return None
     if rapidocr.engine is None:
         rapidocr.initialize_ocr()
-    drops = {}
+    quantities = []
     for left in slots:
         quantity = _read_quantity(frame, left)
         if quantity is None:
             return None
+        quantities.append((left, quantity))
+    templates = _templates(str(_icon_directory()))
+    if not templates:
+        return None
+    drops = {}
+    for left, quantity in quantities:
         name = _read_icon(frame, left, templates)
         if name is None:
             # Skip unbundled event tokens cleanly while still recording confirmed items;

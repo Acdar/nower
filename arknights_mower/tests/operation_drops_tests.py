@@ -194,3 +194,21 @@ def test_unreadable_resource_refuses_templates(monkeypatch, tmp_path):
 
     monkeypatch.setattr(drops.np, "fromfile", denied)
     assert drops._templates(str(tmp_path)) == []
+
+
+def test_later_slot_unreadable_quantity_skips_icon_matching(monkeypatch):
+    image = cv2.cvtColor(
+        cv2.resize(frame("go8_batch2"), (1920, 1080)), cv2.COLOR_BGR2RGB
+    )
+    monkeypatch.setattr(drops.rapidocr, "engine", object())
+    read_quantity = Mock(side_effect=[504, None])
+    read_icon = Mock()
+    load_templates = Mock()
+    monkeypatch.setattr(drops, "_read_quantity", read_quantity)
+    monkeypatch.setattr(drops, "_read_icon", read_icon)
+    monkeypatch.setattr(drops, "_templates", load_templates)
+
+    assert drops.read_operation_drops(image, "UR-7") is None
+    assert read_quantity.call_count == 2
+    load_templates.assert_not_called()
+    read_icon.assert_not_called()
