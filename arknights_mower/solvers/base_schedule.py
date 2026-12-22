@@ -16983,6 +16983,7 @@ class BaseSchedulerSolver(
             accelerate_template="bill_accelerate",
             page_template="order_label",
         )
+        self._wait_trade_strategy_card(room)
 
     def _observe_trade_strategy(self, room, *, trade_level=None, **navigation):
         self._wait_drone_interface(
@@ -16990,12 +16991,38 @@ class BaseSchedulerSolver(
             page_template="order_label",
             **navigation,
         )
+        self._wait_trade_strategy_card(room, trade_level=trade_level)
         return self._cache_facility_state_from_current_page(
             room,
             "trade",
             defer_log=True,
             **({"trade_level": trade_level} if trade_level is not None else {}),
         )
+
+    def _wait_trade_strategy_card(self, room, *, trade_level=None):
+        """等待贸易站订单页淡入完成，避免在过渡帧读取右下角谈判策略卡片。"""
+        if not self._product_switching_enabled() and not getattr(
+            self.op_data, "mood_calculation_enabled", False
+        ):
+            return
+        if trade_level in (1, 2):
+            return
+        from arknights_mower.utils.product_recognition import trade_strategy_card
+
+        for _ in range(3):
+            img = getattr(getattr(self, "recog", None), "img", None)
+            if getattr(img, "shape", None) != (1080, 1920, 3):
+                return
+            try:
+                if trade_strategy_card(img) is not None:
+                    return
+            except RecognizeError:
+                return
+            if trade_level is None and self._observed_trade_level(room) in (1, 2):
+                return
+            if not hasattr(self, "sleep"):
+                return
+            self.sleep(0.2)
 
     def _observed_trade_level(self, room, *, panel=None):
         from arknights_mower.utils.product_recognition import trade_title_level
