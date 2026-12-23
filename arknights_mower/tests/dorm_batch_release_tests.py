@@ -322,10 +322,10 @@ def test_arrange_room_resolves_selection_before_recovery_and_after_observation(s
     instance.ensure_dorm_recovery_order = MagicMock(side_effect=recovery)
     instance.agent_arrange_room({}, ROOM, instance.task.plan, get_time=True)
     assert events == ["prepare", "recovery", "prepare"]
-    assert instance.prepare_dorm_selection.call_args.kwargs == {
-        "preserve_dorm_occupants": False,
-        "observed_candidates": (),
-    }
+    assert not instance.prepare_dorm_selection.call_args.kwargs[
+        "preserve_dorm_occupants"
+    ]
+    assert instance.prepare_dorm_selection.call_args.kwargs["review"] is not None
     assert seen == [selected]
     assert selected[-1] == "红"
     instance.tap_confirm.assert_called_once()
@@ -567,6 +567,92 @@ def test_due_rooms_allocate_before_first_visit(due_rooms):
     assert instance.tasks == [instance.task]
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+def test_release_uses_final_single_recipient_before_visiting_other_room(
+    due_rooms, legacy
+):
+    instance = due_rooms
+    if legacy:
+        instance.task = release("空爆", ROOM, 4, instance.task.time)
+    instance.tasks = [instance.task]
+    visits = {}
+
+    def arrange(new_plan, room, plan, **kwargs):
+        visits[room] = plan.pop(room)
+        instance.op_data = instance.op_data.project_arrangements([{room: visits[room]}])
+        return new_plan
+
+    instance.agent_arrange_room = arrange
+    instance._read_arrangement_order_times = MagicMock()
+    instance.arrange_release_dorm()
+    assert visits == {ROOM: ["Current"] * 4 + ["红"]}
+    assert len(instance.tasks) == 2
+    assert instance.tasks[1].type == TaskTypes.RE_ORDER
+    assert instance.tasks[1].plan == {"dormitory_2": ["陈", "芬"] + ["Current"] * 3}
+
+
+@pytest.mark.parametrize("block", ["vacancy", "reserved", "isolation", "retry"])
+def test_release_keeps_unavailable_rooms_out_of_first_assignment(due_rooms, block):
+    instance = due_rooms
+    instance.tasks = [instance.task]
+    other = "dormitory_2"
+    if block == "vacancy":
+        instance.op_data.dorm.append(Dormitory((other, 2)))
+    elif block == "reserved":
+        instance.op_data.reserved_product_beds[(other, 0)] = "夜刀"
+    elif block == "isolation":
+        config.conf.dorm_isolation = [["红", "杜林"]]
+    else:
+        instance.task.execution_retained = True
+
+    def arrange(new_plan, room, plan, **kwargs):
+        assert plan == {ROOM: ["Current"] * 4 + ["陈"]}
+        return False
+
+    instance.agent_arrange_room = arrange
+    assert instance.arrange_release_dorm()[0] is False
+    assert instance.task.release_dorm_targets() == {"空爆": (ROOM, 4)}
+
+
+@pytest.mark.parametrize(
+    "change", ["observed", "reserved", "working", "interrupted", "new_resident"]
+)
+def test_release_discards_stale_moves_for_other_rooms(due_rooms, change):
+    instance = due_rooms
+    instance.tasks = [instance.task]
+    original = copy.deepcopy(instance.task.plan)
+    other = "dormitory_2"
+
+    def arrange(new_plan, room, plan, **kwargs):
+        assert plan == {ROOM: ["Current"] * 4 + ["红"]}
+        if change == "interrupted":
+            return False
+        row = plan.pop(room)
+        if change == "observed":
+            row[4] = "夜刀"
+        instance.op_data = instance.op_data.project_arrangements([{room: row}])
+        if change == "reserved":
+            instance.op_data.reserved_product_beds[(other, 0)] = "夜刀"
+        elif change == "working":
+            instance.op_data.operators["陈"]._current_room = "central"
+        elif change == "new_resident":
+            instance.op_data = instance.op_data.project_arrangements(
+                [{other: ["夜刀"] + ["Current"] * 4}]
+            )
+        return new_plan
+
+    instance.agent_arrange_room = arrange
+    instance._read_arrangement_order_times = MagicMock()
+    instance.arrange_release_dorm()
+    assert not hasattr(instance, "_release_allocation")
+    assert instance.task.plan == (original if change == "interrupted" else {})
+    for pending in instance.tasks[1:]:
+        assert "陈" not in pending.plan.get(other, ())
+    if change == "interrupted":
+        assert instance.tasks == [instance.task]
+        assert instance.task.release_dorm_targets() == {"空爆": (ROOM, 4)}
+
+
 def test_dispatch_combines_due_rooms(due_rooms):
     instance = due_rooms
     instance.find = MagicMock(return_value=True)
@@ -648,3 +734,49 @@ def test_batch_rechecks_observed_arrival_before_reordering(due_rooms):
     assert len(instance.tasks) == 2
     assert instance.tasks[1].type == TaskTypes.RE_ORDER
     assert instance.tasks[1].plan[ROOM][4] == "红"
+
+
+@pytest.mark.parametrize(
+    "block", ["none", "reserved", "product", "claimed", "isolated", "unknown", "retry"]
+)
+def test_release_fills_only_an_available_vacancy_in_the_same_visit(
+    batch_solver, monkeypatch, block
+):
+    instance, _ = batch_solver
+    data = instance.op_data
+    task = instance.task
+    instance.tasks = [task]
+    original = task.time
+    data.update_detail("空爆", 24, "", -1, True)
+    data.operators["红"].mood = 5
+    data.add(Operator("陈", "", mood=10, time_stamp=datetime.now()))
+    monkeypatch.setattr(resting_priority, "agent_list", list(data.operators))
+    if block == "reserved":
+        instance.tasks.append(
+            SchedulerTask(task_plan={ROOM: ["Current"] * 4 + ["Free"]})
+        )
+    elif block == "product":
+        data.reserved_product_beds[ROOM, 4] = "陈"
+    elif block == "claimed":
+        instance.tasks.append(SchedulerTask(task_plan={"meeting": ["陈"]}))
+    elif block == "isolated":
+        config.conf.dorm_isolation = [["陈", "红"]]
+    elif block == "unknown":
+        data.operators["陈"].time_stamp = None
+    elif block == "retry":
+        task.execution_retained = True
+    visits = []
+
+    def visit(new_plan, room, plan, **kwargs):
+        row = plan.pop(room)
+        visits.append((room, row))
+        instance.op_data = data.project_arrangements([{room: row}])
+        return new_plan
+
+    instance.agent_arrange_room = visit
+    instance._read_arrangement_order_times = MagicMock()
+    instance.arrange_release_dorm()
+    expected = ["红", "陈" if block == "none" else "Current"]
+    assert visits == [(ROOM, ["Current"] * 3 + expected)]
+    assert instance.task is task and task.time == original
+    assert all(t.type != TaskTypes.RE_ORDER for t in instance.tasks)

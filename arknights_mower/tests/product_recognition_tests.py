@@ -410,3 +410,37 @@ def test_order_title_matching_preserves_other_scenes(filename, expected):
 
     assert recog.find("order_label") is None
     assert recog.get_scene() == expected
+
+
+def test_faint_crossfade_order_label_is_rejected():
+    frame = bytes2img((FIXTURES / "trade_order_opening.webp").read_bytes())
+    fading = (frame.astype(np.float32) * 0.15 + 30).astype(np.uint8)
+    encoded = cv2.imencode(".png", cv2.cvtColor(fading, cv2.COLOR_RGB2BGR))[1]
+    device = SimpleNamespace(check_current_focus=lambda: True)
+    recog = Recognizer(device, encoded.tobytes())
+
+    assert recog.find("order_label") is None
+    assert recog.get_scene() != Scene.ORDER_LIST
+
+
+def test_observe_trade_strategy_waits_for_fading_card():
+    solver = solver_for(np.zeros((1080, 1920, 3), dtype=np.uint8))
+    solver.op_data = SimpleNamespace()
+    solver._wait_drone_interface = Mock()
+    solver._product_switching_enabled = Mock(return_value=True)
+    solver._observed_trade_level = Mock(return_value=None)
+    solver._cache_facility_state = Mock()
+    solver._product_ocr_text = Mock(side_effect=AssertionError("unexpected OCR"))
+
+    def show_settled_card(interval):
+        settled = card(0)
+        solver.recog.img = settled
+        solver.recog.gray = cv2.cvtColor(settled, cv2.COLOR_RGB2GRAY)
+
+    solver.sleep = Mock(side_effect=show_settled_card)
+
+    solver._observe_trade_strategy("room_1_1")
+
+    solver.sleep.assert_called_once_with(0.2)
+    solver._cache_facility_state.assert_called_once_with("room_1_1", "trade", "lmd")
+    solver._product_ocr_text.assert_not_called()

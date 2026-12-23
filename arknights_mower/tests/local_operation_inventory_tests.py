@@ -71,15 +71,44 @@ def test_identical_drops_in_distinct_batches_are_both_counted(native):
 
 
 @pytest.mark.parametrize(
-    "observations", [[None, None, None], [{"采购凭证": 3}, {"采购凭证": 8}, None]]
+    "observations",
+    [
+        [None] * operation.MAX_DROP_READ_ATTEMPTS,
+        [
+            {"采购凭证": 3},
+            {"采购凭证": 8},
+            None,
+            {"采购凭证": 3},
+            {"采购凭证": 8},
+            None,
+            {"采购凭证": 3},
+            None,
+        ],
+    ],
 )
 def test_uncertain_settlement_preserves_stock_and_stops_dispatch(native, observations):
     record.save_inventory_counts({"采购凭证": 10})
     native.reader.side_effect = observations
     native.solver._record_batch_drops()
     assert record.get_inventory_counts() == {"采购凭证": 10}
+    assert native.reader.call_count == operation.MAX_DROP_READ_ATTEMPTS
     assert native.solver.inventory_unconfirmed
     assert not native.solver.current_batch_inventory_recorded
+
+
+def test_slow_settlement_animation_confirms_within_attempt_budget(native):
+    record.save_inventory_counts({"龙门币": 1000, "炽合金": 10})
+    native.reader.side_effect = [
+        None,
+        None,
+        {"龙门币": 504, "炽合金": 2},
+        {"龙门币": 504, "炽合金": 2},
+    ]
+    native.solver._record_batch_drops()
+    assert record.get_inventory_counts() == {"龙门币": 1504, "炽合金": 12}
+    assert native.reader.call_count == 4
+    assert not native.solver.inventory_unconfirmed
+    assert native.solver.current_batch_inventory_recorded
 
 
 def test_unknown_inventory_never_becomes_the_drop_quantity(native):

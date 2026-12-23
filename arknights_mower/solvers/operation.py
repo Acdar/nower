@@ -42,6 +42,7 @@ REPEAT_PICKER_STEP_Y = 78
 REPEAT_PICKER_MAX_SWIPE_STEPS = 4
 MAX_REPEAT_SCROLL_ATTEMPTS = 10
 MAX_REPEAT_OPEN_WAIT_ATTEMPTS = 2
+MAX_DROP_READ_ATTEMPTS = 8
 REPEAT_BUTTON_POS = (1501, 891)
 REPEAT_PICKER_CENTER = (1500, 595)
 PROXY_CHECKBOX_Y = 888
@@ -376,13 +377,19 @@ class OperationSolver(SceneGraphSolver):
         try:
             previous = None
             confirmed = None
-            for attempt in range(3):
+            for attempt in range(MAX_DROP_READ_ATTEMPTS):
                 if attempt:
                     self.sleep(0.5)
                 observed = (
                     read_operation_drops(self.recog.img, self.stage_id)
                     if self.scene() == Scene.OPERATOR_FINISH
                     else None
+                )
+                logger.debug(
+                    "本地作战掉落识别尝试 %s/%s: %s",
+                    attempt + 1,
+                    MAX_DROP_READ_ATTEMPTS,
+                    observed,
                 )
                 if observed and observed == previous:
                     confirmed = observed

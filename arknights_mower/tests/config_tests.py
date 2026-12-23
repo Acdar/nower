@@ -263,6 +263,25 @@ class TestAtomicWrite(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertTrue(target.is_file())
 
+    def test_preserves_symlink_and_writes_target(self):
+        remote = self.dir / "sync" / "target.json"
+        remote.parent.mkdir(parents=True, exist_ok=True)
+        remote.write_text("old", encoding="utf-8")
+        link = self.dir / "local" / "target.json"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(remote, link)
+        except (OSError, NotImplementedError):
+            self.skipTest("symlink privilege unavailable")
+
+        atomic_write(link, lambda f: f.write("new"))
+
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(link.resolve(), remote.resolve())
+        self.assertEqual(remote.read_text(encoding="utf-8"), "new")
+        leftovers = [p for p in self.dir.rglob(".*.tmp") if p.is_file()]
+        self.assertEqual(leftovers, [])
+
 
 class TestMigrateAppConfigPaths(unittest.TestCase):
     def setUp(self):

@@ -1198,6 +1198,8 @@ class Recognizer:
             min_val, max_val, min_loc, max_loc = cv2.minMaxLoc(result)
             top_left = va(max_loc, scope[0])
             if max_val >= threshold:
+                if res_name == "order_label" and int(np.ptp(img)) < 60:
+                    return None
                 logger.debug(f"find: {res_name} {top_left=} {max_val=}")
                 return top_left, va(top_left, (w, h))
             if res_name == "connecting":

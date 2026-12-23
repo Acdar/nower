@@ -194,3 +194,43 @@ def test_unreadable_resource_refuses_templates(monkeypatch, tmp_path):
 
     monkeypatch.setattr(drops.np, "fromfile", denied)
     assert drops._templates(str(tmp_path)) == []
+
+
+def test_later_slot_unreadable_quantity_skips_icon_matching(monkeypatch):
+    image = cv2.cvtColor(
+        cv2.resize(frame("go8_batch2"), (1920, 1080)), cv2.COLOR_BGR2RGB
+    )
+    monkeypatch.setattr(drops.rapidocr, "engine", object())
+    read_quantity = Mock(side_effect=[504, None])
+    read_icon = Mock()
+    load_templates = Mock()
+    monkeypatch.setattr(drops, "_read_quantity", read_quantity)
+    monkeypatch.setattr(drops, "_read_icon", read_icon)
+    monkeypatch.setattr(drops, "_templates", load_templates)
+
+    assert drops.read_operation_drops(image, "UR-7") is None
+    assert read_quantity.call_count == 2
+    load_templates.assert_not_called()
+    read_icon.assert_not_called()
+
+
+def test_antialiased_thin_stroke_recovers_with_lower_threshold(monkeypatch):
+    image = np.zeros((720, 1280, 3), dtype=np.uint8)
+    left = 67
+    region = image[588:624, left + 15 : left + 130]
+    region[12:25, 75:78] = 240
+    region[17:25, 80:83] = 240
+    region[18:19, 78:80] = 178
+    region[24:25, 78:80] = 178
+
+    def fake_ocr(crop, **kwargs):
+        width = crop.shape[1]
+        if width <= (3 + 12) * 3:
+            return [("6", 0.68)], None
+        return [("6", 0.999)], None
+
+    engine = Mock(side_effect=fake_ocr)
+    monkeypatch.setattr(drops.rapidocr, "engine", engine)
+
+    assert drops._read_quantity(image, left) == 6
+    assert engine.call_count == 2
