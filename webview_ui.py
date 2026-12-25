@@ -719,7 +719,10 @@ def close_channel(channel):
 
 
 def own_channel(channel):
-    from arknights_mower.utils.lifecycle import Phase, shutdown
+    from arknights_mower.utils.lifecycle import OwnedResource, Phase, shutdown
+
+    if isinstance(getattr(channel, "_mower_cleanup", None), OwnedResource):
+        return channel
 
     def close():
         # The queue feeder may have no reader left. Discard pending UI/log data.
@@ -728,7 +731,7 @@ def own_channel(channel):
             cancel()
         channel.close()
 
-    channel._mower_cleanup = shutdown.own(
+    channel._mower_cleanup = shutdown.own_temporary(
         f"desktop channel {id(channel)}", close, Phase.CHANNEL
     )
     return channel
@@ -738,7 +741,11 @@ def own_child(process, connection=None):
     from threading import Thread
 
     from arknights_mower.utils.device.owned import close_process
-    from arknights_mower.utils.lifecycle import Phase, shutdown
+    from arknights_mower.utils.lifecycle import OwnedResource, Phase, shutdown
+
+    record = getattr(process, "_mower_cleanup", None)
+    if isinstance(record, OwnedResource):
+        return record
 
     pid = process.pid
     owner_pid = os.getpid()
@@ -759,7 +766,9 @@ def own_child(process, connection=None):
             sender.join(0.2)
         close_process(process, owner_pid, timeout=3)
 
-    record = shutdown.own(f"desktop child {pid}:{id(process)}", close, Phase.UI)
+    record = shutdown.own_temporary(
+        f"desktop child {pid}:{id(process)}", close, Phase.UI
+    )
     process._mower_cleanup = record
     return record
 

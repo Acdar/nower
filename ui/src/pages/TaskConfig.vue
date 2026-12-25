@@ -11,9 +11,8 @@ import {
 } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import ChevronForward from '@vicons/ionicons5/es/ChevronForward'
-import SettingsOutline from '@vicons/ionicons5/es/SettingsOutline'
 import SwapVerticalOutline from '@vicons/ionicons5/es/SwapVerticalOutline'
-import CheckboxOutline from '@vicons/ionicons5/es/CheckboxOutline'
+import InlineChoice from '@/components/InlineChoice.vue'
 import WarningOutline from '@vicons/ionicons5/es/WarningOutline'
 import { useConfigStore } from '@/stores/config'
 import { useGuiStore } from '@/stores/gui'
@@ -35,7 +34,7 @@ import { orderNavigation } from '@/configuration/navigationOrder'
 import NavigationOrderDialog from '@/configuration/NavigationOrderDialog.vue'
 import NavigationResizer from '@/configuration/NavigationResizer.vue'
 import { readinessIssues, setTaskEnabled, taskState, taskStatus } from '@/configuration/taskState'
-import { useTaskPageScroll } from '@/configuration/taskPageScroll'
+import { stickyHeaderHeight, useTaskPageScroll } from '@/configuration/taskPageScroll'
 import {
   elementTop,
   highlightReveal,
@@ -208,9 +207,7 @@ const sectionRef = (id) => (element) => {
 }
 const sectionTop = (id) => sections.get(id)?.offsetTop ?? 0
 // 当前项的标题固定在顶部时占的高度：判断当前项和定位分组时都从标题下方算起。
-const stickyHeight = (id = current.value) =>
-  sections.get(id)?.querySelector?.('.task-page-header, .settings-category-header')?.offsetHeight ??
-  0
+const stickyHeight = (id = current.value) => stickyHeaderHeight(sections.get(id))
 
 const pageScroll = useTaskPageScroll({ scroller })
 
@@ -289,7 +286,9 @@ let spyFrame = 0
 let addressTimer = 0
 
 watch(searching, (active) => {
-  if (active) clearTimeout(addressTimer)
+  if (!active) return
+  pageScroll.interrupt()
+  clearTimeout(addressTimer)
 })
 
 function onScroll() {
@@ -322,6 +321,7 @@ function updateCurrent() {
   spyFrame = 0
   const element = scroller.value
   if (!element || !isOwnRoute() || revealing || searching.value) return
+  pageScroll.realign()
   const probe = element.scrollTop + stickyHeight() + 8
   let id = entries.value[0].id
   for (const item of entries.value) {
@@ -431,38 +431,26 @@ onBeforeUnmount(() => {
 <template>
   <div class="task-config settings-page" :class="{ 'task-config--combined': combined }">
     <div class="task-config-narrow">
-      <n-select
-        class="task-config-picker"
-        :value="current"
-        :options="taskOptions"
-        :consistent-menu-width="false"
-        aria-label="选择任务"
-        @update:value="open"
-      />
-      <ConfigurationSearch
-        v-model="query"
-        class="task-config-search"
-        placeholder="搜索任务或设置"
-        @keydown.esc="query = ''"
-      />
+      <InlineChoice label="选择任务" :value="current" :options="taskOptions" @update:value="open" />
+      <ConfigurationSearch v-model="query" placeholder="搜索任务或设置" @keydown.esc="query = ''" />
       <button
         v-if="inSettingsPart"
         type="button"
-        class="task-config-settings task-config-order"
+        class="configuration-jump"
         aria-label="任务配置"
         title="回到任务"
         @click="open(lastTask)"
       >
-        <n-icon :component="CheckboxOutline" aria-hidden="true" />
+        任务
       </button>
       <SessionLink
         v-else
         :to="SETTINGS_PATH"
-        class="task-config-settings"
+        class="configuration-jump"
         aria-label="设置"
         title="设置"
       >
-        <n-icon :component="SettingsOutline" aria-hidden="true" />
+        设置
       </SessionLink>
       <SettingsNote
         v-for="item in readiness"
@@ -483,6 +471,7 @@ onBeforeUnmount(() => {
       ref="scroller"
       class="task-config-main"
       @scroll.passive="onScroll"
+      @wheel.passive="pageScroll.interrupt"
       @pointerdown="pageScroll.interrupt"
       @keydown="pageScroll.interrupt"
     >
@@ -519,7 +508,7 @@ onBeforeUnmount(() => {
                 :class="{ 'task-page-icon--off': page.state.switchable && !page.state.enabled }"
                 aria-hidden="true"
               >
-                <n-icon :component="configurationIcons[page.task.id]" :size="22" />
+                <n-icon :component="configurationIcons[page.task.id]" :size="28" />
               </span>
               <div class="task-page-titles">
                 <div class="task-page-title-row">
@@ -608,7 +597,7 @@ onBeforeUnmount(() => {
         />
         <button
           type="button"
-          class="task-config-settings task-config-order"
+          class="configuration-order"
           :aria-label="combined ? '调整任务与设置分类的顺序' : '调整任务顺序'"
           :title="combined ? '调整任务与设置分类的顺序' : '调整任务顺序'"
           @click="orderEditing = true"
@@ -619,21 +608,21 @@ onBeforeUnmount(() => {
         <button
           v-if="inSettingsPart"
           type="button"
-          class="task-config-settings task-config-order"
+          class="configuration-jump"
           aria-label="任务配置"
           title="回到任务"
           @click="open(lastTask)"
         >
-          <n-icon :component="CheckboxOutline" aria-hidden="true" />
+          任务
         </button>
         <SessionLink
           v-else
           :to="SETTINGS_PATH"
-          class="task-config-settings"
+          class="configuration-jump"
           aria-label="设置"
           title="设置"
         >
-          <n-icon :component="SettingsOutline" aria-hidden="true" />
+          设置
         </SessionLink>
       </div>
       <SessionLink
@@ -675,6 +664,7 @@ onBeforeUnmount(() => {
 .task-config {
   --task-config-inline: 32px;
   --settings-page-inline: var(--task-config-inline);
+  container: task-frame / size;
   display: grid;
   grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) auto;
   flex: 1 1 0;
@@ -725,35 +715,6 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-.task-config-aside-head :deep(.configuration-search),
-.task-config-narrow :deep(.configuration-search) {
-  margin-bottom: 0;
-}
-
-.task-config-settings {
-  display: inline-grid;
-  flex: none;
-  place-items: center;
-  width: 34px;
-  height: 34px;
-  border-radius: 50%;
-  color: var(--mower-text);
-  font-size: 16px;
-  text-decoration: none;
-}
-
-.task-config-settings:hover,
-.task-config-settings:focus-visible {
-  background: var(--mower-control-hover);
-}
-
-.task-config-order {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  cursor: pointer;
-}
-
 /* 导航区：分开时只有任务导航，自己滚动；合为一页时任务和设置两份导航上下相接，一起滚动。 */
 .task-config-navs {
   display: flex;
@@ -789,12 +750,12 @@ onBeforeUnmount(() => {
 
 .task-config-alert .n-icon {
   margin-top: 1px;
-  color: var(--mower-warning-text);
+  color: var(--mower-warning-ink);
 }
 
 .task-config-alert-action {
   grid-column: 2;
-  color: var(--mower-warning-text);
+  color: var(--mower-warning-ink);
   font-weight: 600;
 }
 
@@ -834,31 +795,6 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--settings-border);
 }
 
-/* 任务标题固定在这一页的顶部，滚到下一项任务时被下一页的标题顶走。 */
-.task-page-header {
-  position: sticky;
-  top: 0;
-  z-index: 5;
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  margin: 0 calc(-1 * var(--task-config-inline)) 4px;
-  padding: 22px var(--task-config-inline) 14px;
-  background: var(--settings-backdrop);
-}
-
-.task-page-icon {
-  display: inline-grid;
-  flex: none;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  border-radius: calc(12px * var(--mower-corner-scale));
-  corner-shape: var(--mower-corner-shape);
-  background: color-mix(in srgb, var(--mower-primary) 11%, transparent);
-  color: var(--mower-primary);
-}
-
 .task-page-icon--off {
   background: var(--mower-control-surface);
   color: var(--mower-text-muted);
@@ -871,20 +807,15 @@ onBeforeUnmount(() => {
 
 .task-page-title-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 4px 10px;
   min-width: 0;
 }
 
 .task-page-title {
-  margin: 0;
-  overflow: hidden;
-  font-size: 22px;
-  font-weight: 650;
-  letter-spacing: -0.01em;
-  line-height: 30px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 /* 状态标签：已启用为主题色，需要处理为橙色，未启用和没有开关的任务为灰色。 */
@@ -917,7 +848,7 @@ onBeforeUnmount(() => {
 
 .task-page-status--attention {
   background: var(--mower-warning-block);
-  color: var(--mower-warning-text);
+  color: var(--mower-warning-ink);
 }
 
 .task-page-status--inline.task-page-status--on,
@@ -962,34 +893,31 @@ onBeforeUnmount(() => {
   flex: none;
 }
 
-.task-page-group {
-  margin: 0;
-  color: var(--mower-text-muted);
-  font-size: 12.5px;
-  line-height: 18px;
-}
-
-/* 较窄时才出现的顶部工具条。 */
 .task-config-narrow {
-  grid-area: 1 / 1;
-  display: none;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px;
-  padding: 10px var(--task-config-inline);
-}
-
-.task-config-picker {
-  flex: 0 1 180px;
-}
-
-.task-config-search {
-  flex: 1 1 160px;
-  min-width: 0;
+  padding-inline: var(--task-config-inline);
 }
 
 .task-config-readiness {
-  flex: 1 1 100%;
+  grid-column: 1 / -1;
+}
+
+/* 放大后横屏高度有限。提示可在工具栏内滚动，给下方的编辑区留出空间。 */
+@container task-frame (max-height: 280px) {
+  .task-config .task-config-narrow {
+    grid-auto-rows: max-content;
+    box-sizing: border-box;
+    max-height: max(44px, 58cqh);
+    row-gap: 4px;
+    padding-block: 4px;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .task-config-narrow .task-config-readiness {
+    gap: 6px;
+    padding: 3px 8px;
+    font-size: 12px;
+  }
 }
 
 .task-config-action {
@@ -1067,10 +995,6 @@ onBeforeUnmount(() => {
 @container main-content (max-width: 760px) {
   .task-config-aside {
     display: none;
-  }
-
-  .task-config-narrow {
-    display: flex;
   }
 }
 

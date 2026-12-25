@@ -7,16 +7,17 @@
     :theme="theme == 'dark' ? darkTheme : undefined"
     :theme-overrides="theme == 'dark' ? mowerDarkThemeOverrides : mowerLightThemeOverrides"
     :hljs="hljs"
-    :style="{ userSelect: 'none', ...mowerCssVariables }"
+    style="user-select: none"
     :class="{
       'provider--dark': theme === 'dark',
-      'provider--halloween': halloweenActive,
+      'provider--halloween': holiday === 'halloween',
+      'provider--christmas': holiday === 'christmas',
       'provider--window-shell': windowShellActive,
       'provider--mobile-browser': mobileBrowser
     }"
   >
     <HalloweenBackdrop
-      v-if="halloweenActive"
+      v-if="holiday === 'halloween'"
       :sidebar-width="isMobileNav || sidebarHidden ? 0 : sidebarCollapsed ? 64 : 210"
       :header-height="windowShellActive || (fallbackAppMenu && appMenuVisible) ? 36 : 0"
       :native-header="windowShellActive && windowShellCapabilities.controls === 'native'"
@@ -133,7 +134,7 @@
                 <n-layout-sider
                   v-if="!isMobileNav"
                   v-show="!sidebarHidden"
-                  :class="{ 'halloween-shell': halloweenActive }"
+                  :class="holidayShell"
                   :bordered="!windowShellActive"
                   collapse-mode="width"
                   :collapsed-width="64"
@@ -241,8 +242,13 @@
                     </div>
                   </n-modal>
                 </n-layout-content>
-                <n-layout-footer v-if="isMobileNav" class="navigation-footer">
-                  <MobileTabBar :more-open="mobileMenuOpen" @more="mobileMenuOpen = true" />
+                <!-- 保留底栏的位置，切换侧栏时避免移动内容节点、丢失滚动位置和焦点。 -->
+                <n-layout-footer v-show="isMobileNav" class="navigation-footer">
+                  <MobileTabBar
+                    v-if="isMobileNav"
+                    :more-open="mobileMenuOpen"
+                    @more="mobileMenuOpen = true"
+                  />
                 </n-layout-footer>
               </n-layout>
               <ChatBot
@@ -258,10 +264,13 @@
               placement="left"
               :width="280"
               aria-label="全部页面"
-              :style="mowerCssVariables"
             >
-              <div class="sidebar-drawer" :class="{ 'halloween-shell': halloweenActive }">
-                <HalloweenBackdrop v-if="halloweenActive" :sidebar-width="280" :header-height="0" />
+              <div class="sidebar-drawer" :class="holidayShell">
+                <HalloweenBackdrop
+                  v-if="holiday === 'halloween'"
+                  :sidebar-width="280"
+                  :header-height="0"
+                />
                 <SidebarUpdateChecks
                   :collapsible="false"
                   :version="softwareVersion"
@@ -340,7 +349,7 @@ import { interfaceZoomShortcuts, useInterfaceZoom } from '@/composables/interfac
 import { logViewMenuKey } from '@/stores/logWorkspace'
 import { useResolvedTheme } from '@/composables/theme'
 import { themeSelectionKey, useThemeSelection } from '@/composables/themeSelection'
-import { provideHalloweenSeason } from '@/composables/halloween'
+import { provideHoliday } from '@/composables/holiday'
 import {
   mowerDarkCssVariables,
   mowerDarkThemeOverrides,
@@ -351,6 +360,7 @@ import '@/theme/mower.css'
 import '@/styles/breakpoints.css'
 import '@/styles/skeleton.css'
 import '@/styles/halloween.css'
+import '@/styles/christmas.css'
 import {
   createWindowShellAdapter,
   formatWindowTitle,
@@ -583,17 +593,17 @@ const logBackground = useLogBackgroundStore()
 watch(theme, (value) => logBackground.setTheme(value), { immediate: true })
 const setTheme = useThemeSelection(themePreference, theme)
 provide(themeSelectionKey, setTheme)
-// Also applied to the document root and provider so teleported modals, popovers, and :root rules resolve --mower-*.
+// 抽屉、筛选浮层和干员档案会挂到 body，它们与 :root 规则从同一个根元素继承 --mower-* 主题变量。
 const mowerCssVariables = computed(() =>
   theme.value === 'dark' ? mowerDarkCssVariables : mowerLightCssVariables
 )
 watch(
   mowerCssVariables,
-  (vars) => {
+  (variables) => {
     const rootStyle = document.documentElement?.style
     if (!rootStyle?.setProperty) return
-    for (const [key, value] of Object.entries(vars)) {
-      rootStyle.setProperty(key, value)
+    for (const [name, value] of Object.entries(variables)) {
+      rootStyle.setProperty(name, value)
     }
   },
   { immediate: true, flush: 'sync' }
@@ -679,8 +689,10 @@ watch(
   },
   { immediate: true }
 )
-const { softwareVersionDisplay, watermarkVisible, halloweenMode } = storeToRefs(guiStore)
-const halloweenActive = provideHalloweenSeason(halloweenMode)
+const { softwareVersionDisplay, watermarkVisible, halloweenMode, christmasMode } =
+  storeToRefs(guiStore)
+const holiday = provideHoliday(halloweenMode, christmasMode)
+const holidayShell = computed(() => holiday.value && `${holiday.value}-shell`)
 
 const update_notice_store = useUpdateNoticeStore()
 const { notice: updateNotice } = storeToRefs(update_notice_store)
@@ -897,6 +909,9 @@ function actions_on_resize() {
   const width = (window.innerWidth || document.documentElement.clientWidth) / zoom
   isMobileNav.value = width < 680
   mobile.value = width < 850
+  // 日期等浮层挂在 body，沿用页面按实际可用宽度判断的窄屏模式。
+  if (mobile.value) document.documentElement.dataset.mowerCompact = ''
+  else delete document.documentElement.dataset.mowerCompact
   if (!userToggledSidebar.value) {
     sidebarCollapsed.value = width < 850
   }
@@ -1120,10 +1135,11 @@ onBeforeUnmount(() => {
   document.removeEventListener('visibilitychange', handleLogVisibilityChange)
   disposeModalDrag?.()
   windowShell.dispose()
-  document.documentElement.classList.remove('mower-theme-changing')
-  for (const key of Object.keys(mowerCssVariables.value)) {
-    document.documentElement?.style?.removeProperty?.(key)
+  for (const name of Object.keys(mowerCssVariables.value)) {
+    document.documentElement.style.removeProperty(name)
   }
+  document.documentElement.classList.remove('mower-theme-changing')
+  delete document.documentElement.dataset.mowerCompact
   delete document.documentElement.dataset.windowShellTheme
   delete document.documentElement.dataset.mowerTheme
 })

@@ -514,10 +514,13 @@ export const mowerDarkThemeOverrides = createMowerTheme({
 function createMowerCssVariables(theme, defaults) {
   return {
     '--mower-text': theme.common.textColorBase ?? defaults.textColorBase,
+    '--mower-text-secondary': theme.common.textColor2 ?? defaults.textColor2,
     '--mower-text-muted': theme.common.textColor3 ?? defaults.textColor3,
     '--mower-border': theme.common.borderColor,
     '--mower-page': theme.common.bodyColor,
     '--mower-surface': theme.common.cardColor,
+    '--mower-surface-raised': theme.common.modalColor,
+    '--mower-panel-radius': theme.Card.borderRadius,
     '--mower-sidebar-surface': theme.Layout.siderColor,
     '--mower-shadow-surface': 'none',
     '--mower-shadow-control': 'none',
