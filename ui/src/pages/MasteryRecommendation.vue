@@ -778,7 +778,22 @@ const batchProgress = ref('')
 let batchController = null
 onUnmounted(() => batchController?.abort())
 const totalGoalCount = computed(() => planEntries.value.length + store.goals.length)
-const isGoalPlanned = (cid, mid) => goalSelected(store.goals, cid, mid)
+// 保留每个干员的目标顺序和重复项。模组等级取首个匹配项，卡片统计全部目标。
+const goalsByOperator = computed(() => {
+  const groups = new Map()
+  for (const goal of store.goals) {
+    const id = goal.char_id
+    let group = groups.get(id)
+    if (!group) {
+      group = []
+      groups.set(id, group)
+    }
+    group.push(goal)
+  }
+  return groups
+})
+const goalsFor = (cid) => goalsByOperator.value.get(cid) ?? []
+const isGoalPlanned = (cid, mid) => goalSelected(goalsFor(cid), cid, mid)
 const levelGoalFor = (op) => selectedLevelGoal(op, hasPlannedSkill(op), store.goals)
 const eliteLabel = (elite) => ['精零', '精一', '精二'][elite] || `精${elite}`
 function levelChoices(op) {
@@ -810,8 +825,7 @@ async function applyLevelTarget(op, key) {
     if (existing) await toggleGoal(op, existing.module_id, false)
   }
 }
-const hasPlannedGoal = (op) =>
-  hasPlannedSkill(op) || store.goals.some((goal) => goal.char_id === op.char_id)
+const hasPlannedGoal = (op) => hasPlannedSkill(op) || goalsFor(op.char_id).length > 0
 function matchesSearch(name, search) {
   return (
     !search.trim() ||
@@ -863,8 +877,7 @@ async function changeTarget(op, rec, value) {
 const moduleTargets = ref({})
 function moduleTarget(op, module) {
   return (
-    store.goals.find((goal) => goal.char_id === op.char_id && goal.module_id === module.id)
-      ?.target_level ||
+    goalsFor(op.char_id).find((goal) => goal.module_id === module.id)?.target_level ||
     moduleTargets.value[`${op.char_id}:${module.id}`] ||
     module.max_level ||
     1
@@ -1726,6 +1739,7 @@ const displayList = computed(() => {
 
 const filteredPlanItems = computed(() => {
   const { mastery, module, elite1, elite2 } = surveyFilters.value
+  if (mastery === null && module === null && elite1 === null && elite2 === null) return []
   return displayList.value.flatMap((op) => {
     const matches = surveyFor(op)
     const skills =
@@ -1761,6 +1775,8 @@ const filteredPlanItems = computed(() => {
               target_level: moduleTarget(op, entry)
             }))
         : []
+    const items = [...skills, ...modules]
+    if (elite1 === null && elite2 === null) return items
     const qualifies = (rate, threshold) => threshold !== null && rate !== null && rate >= threshold
     const choices = operatorLevelGoals(op)
     const phase =
@@ -1769,13 +1785,15 @@ const filteredPlanItems = computed(() => {
         : qualifies(matches.elite1, elite1)
           ? 1
           : 0
-    const selected = choices.find((choice) => choice.key === levelGoalFor(op))
     const goal = choices.find((choice) => choice.elite === phase && choice.level === 1)
-    const promotion =
-      goal && op.elite < phase && (!selected || selected.elite < phase)
-        ? [{ kind: 'promotion', char_id: op.char_id, module_id: goal.key }]
-        : []
-    return [...skills, ...modules, ...promotion]
+    if (goal && op.elite < phase) {
+      const selectedKey = selectedLevelGoal(op, hasPlannedSkill(op), goalsFor(op.char_id))
+      const selected = choices.find((choice) => choice.key === selectedKey)
+      if (!selected || selected.elite < phase) {
+        items.push({ kind: 'promotion', char_id: op.char_id, module_id: goal.key })
+      }
+    }
+    return items
   })
 })
 
@@ -2162,7 +2180,7 @@ function plannedCountFor(op) {
   const skills = (op.recommendations || []).filter((rec) =>
     isSkillPlanned(op.char_id, rec.skill_index)
   ).length
-  const goals = store.goals.filter((goal) => goal.char_id === op.char_id).length
+  const goals = goalsFor(op.char_id).length
   return skills + goals
 }
 
