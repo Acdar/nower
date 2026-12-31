@@ -11,12 +11,12 @@ from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta
 from threading import Event, Lock
 
-import pytz
 from tzlocal import get_localzone
 
-from arknights_mower.solvers.mood_history_query import mood_curve_filter
+from arknights_mower.solvers import mood_history_query
 from arknights_mower.utils import config
 from arknights_mower.utils.activity_observations import snapshot_observations
+from arknights_mower.utils.datetime import SERVER_ZONE
 from arknights_mower.utils.log import logger
 from arknights_mower.utils.path import get_path
 
@@ -87,6 +87,66 @@ _DB_TABLE_STMTS = (
     "CREATE TABLE IF NOT EXISTS workshop_inventory_pending ("
     "item_name TEXT PRIMARY KEY, baseline INTEGER NOT NULL, directions INTEGER NOT NULL DEFAULT 3)",
     "CREATE TABLE IF NOT EXISTS log (time INTEGER,task TEXT,level TEXT,message TEXT)",
+    "CREATE TABLE IF NOT EXISTS recruitment_event ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT NOT NULL UNIQUE,"
+    "schema_version INTEGER NOT NULL, kind TEXT NOT NULL, slot INTEGER NOT NULL,"
+    "run_id TEXT NOT NULL, tag_group_id TEXT, recruitment_id TEXT,"
+    "occurred_at REAL NOT NULL, payload_json TEXT NOT NULL,"
+    "source TEXT NOT NULL, link_status TEXT NOT NULL, app_version TEXT,"
+    "resource_version TEXT, data_fingerprint TEXT, account_uid TEXT, server TEXT)",
+    "CREATE INDEX IF NOT EXISTS recruitment_event_slot_id "
+    "ON recruitment_event(slot, id)",
+    "CREATE INDEX IF NOT EXISTS recruitment_event_kind_id "
+    "ON recruitment_event(kind, id)",
+    "CREATE INDEX IF NOT EXISTS recruitment_event_time "
+    "ON recruitment_event(occurred_at)",
+    "CREATE INDEX IF NOT EXISTS recruitment_event_group_kind "
+    "ON recruitment_event(tag_group_id, kind, id)",
+    "CREATE INDEX IF NOT EXISTS recruitment_event_recruitment_kind "
+    "ON recruitment_event(recruitment_id, kind, id)",
+    "CREATE TABLE IF NOT EXISTS recruitment_slot_state ("
+    "slot INTEGER PRIMARY KEY, state_json TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS recruitment_refresh_observation ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, account_uid TEXT, channel_id TEXT,"
+    "binding_id TEXT, observed_at REAL NOT NULL, source TEXT NOT NULL,"
+    "available INTEGER NOT NULL, remaining_seconds INTEGER, progress_percent INTEGER,"
+    "operators_json TEXT, staffing_changed INTEGER NOT NULL, event_cursor INTEGER NOT NULL,"
+    "capacity INTEGER NOT NULL DEFAULT 3)",
+    "CREATE INDEX IF NOT EXISTS recruitment_refresh_observation_account "
+    "ON recruitment_refresh_observation(account_uid,channel_id,id)",
+    "CREATE TABLE IF NOT EXISTS recruitment_potential_snapshot ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, snapshot_id TEXT NOT NULL UNIQUE,"
+    "schema_version INTEGER NOT NULL, account_uid TEXT NOT NULL, channel_id TEXT NOT NULL,"
+    "source TEXT NOT NULL, source_at REAL, observed_at REAL NOT NULL, recorded_at REAL NOT NULL,"
+    "content_hash TEXT NOT NULL, roster_json TEXT NOT NULL, items_json TEXT)",
+    "CREATE INDEX IF NOT EXISTS recruitment_potential_snapshot_account_observed "
+    "ON recruitment_potential_snapshot(account_uid, channel_id, observed_at, id)",
+    "CREATE INDEX IF NOT EXISTS recruitment_potential_snapshot_account_source "
+    "ON recruitment_potential_snapshot(account_uid, channel_id, source_at, id)",
+    "CREATE TABLE IF NOT EXISTS recruitment_account_binding ("
+    "id INTEGER PRIMARY KEY CHECK(id=1), account_uid TEXT NOT NULL, channel_id TEXT NOT NULL,"
+    "bound_at REAL NOT NULL, binding_id TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS recruitment_action ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, binding_id TEXT, slot INTEGER NOT NULL,"
+    "action TEXT NOT NULL, params TEXT NOT NULL, rush INTEGER NOT NULL DEFAULT 0,"
+    "status TEXT NOT NULL, updated_at REAL NOT NULL, error TEXT,"
+    "hire_at REAL, rush_at REAL, refresh_at REAL)",
+    "CREATE INDEX IF NOT EXISTS recruitment_action_binding "
+    "ON recruitment_action(binding_id,status,slot)",
+    "CREATE TABLE IF NOT EXISTS recruitment_manual_selection ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, slot INTEGER NOT NULL,"
+    "tag_group_id TEXT NOT NULL, reason TEXT NOT NULL, expected_star INTEGER,"
+    "tags_json TEXT NOT NULL, combinations_json TEXT NOT NULL,"
+    "recommended_json TEXT, selected_tags_json TEXT, duration_minutes INTEGER,"
+    "status TEXT NOT NULL, status_detail TEXT, account_uid TEXT, server TEXT,"
+    "account_binding_id TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL,"
+    "applied_at REAL)",
+    "CREATE INDEX IF NOT EXISTS recruitment_manual_selection_slot_status "
+    "ON recruitment_manual_selection(slot, status)",
+    "CREATE INDEX IF NOT EXISTS recruitment_manual_selection_status_id "
+    "ON recruitment_manual_selection(status, id)",
+    "CREATE INDEX IF NOT EXISTS recruitment_manual_selection_group "
+    "ON recruitment_manual_selection(tag_group_id)",
     "CREATE TABLE IF NOT EXISTS operation_history ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT,"
     "stage_id TEXT,"
@@ -115,6 +175,16 @@ def _ensure_tables(conn):
         conn.execute("DROP TRIGGER IF EXISTS inventory_observed")
         for stmt in _DB_TABLE_STMTS:
             conn.execute(stmt)
+        if not any(
+            row[1] == "capacity"
+            for row in conn.execute(
+                "PRAGMA table_info(recruitment_refresh_observation)"
+            )
+        ):
+            # 旧版只接受分母为 3 的读数。
+            conn.execute(
+                "ALTER TABLE recruitment_refresh_observation ADD COLUMN capacity INTEGER NOT NULL DEFAULT 3"
+            )
         pending_columns = {
             row[1]
             for row in conn.execute("PRAGMA table_info(workshop_inventory_pending)")
@@ -1076,14 +1146,12 @@ def _mood_report_members(bindings):
     members = f"""
         SELECT DISTINCT b.name
         FROM agent_action b
-        WHERE b.current_time >= DATE(?1, '-7 day', 'localtime')
+        WHERE b.current_time >= {mood_history_query.MOOD_CURVE_START_SQL}
           AND b.is_high = 1 AND b.current_room NOT LIKE 'dormitory%'
         UNION SELECT '菲亚梅塔' AS name
         {extra}
     """
-    # SQLite 先在 UTC 上减去一周或一个月，再换算到本地日期。整份报表共用同一时刻。
-    now = datetime.now().astimezone(pytz.utc).strftime("%Y-%m-%d %H:%M:%S")
-    return members, (now, *names)
+    return members, (mood_history_query.mood_report_time(), *names)
 
 
 class _WorkRestHistory:
@@ -1158,7 +1226,7 @@ def get_mood_ratios(*, include_work_rest=True):
     members, params = _mood_report_members(bindings)
     try:
         columns = {row[1] for row in _fetchall("PRAGMA table_info(agent_action)")}
-        curve = mood_curve_filter(columns)
+        curve = mood_history_query.mood_curve_filter(columns)
         if include_work_rest:
             related = "a.related_operator" if "related_operator" in columns else "NULL"
             event = "a.mood_event" if "mood_event" in columns else "NULL"
@@ -1173,7 +1241,7 @@ def get_mood_ratios(*, include_work_rest=True):
                            a.agent_group, a.mood, a.current_time AS observed_at,
                            {related}, {event}
                     FROM agent_action a JOIN members m ON a.name = m.name
-                    WHERE a.current_time >= DATE(?1, '-7 day', 'localtime')
+                    WHERE a.current_time >= {mood_history_query.MOOD_CURVE_START_SQL}
                     UNION ALL
                     SELECT h.name, 0, h.current_room, h.rowid,
                            NULL, NULL, h.current_time, NULL, NULL
@@ -1182,7 +1250,7 @@ def get_mood_ratios(*, include_work_rest=True):
                         SELECT a.rowid
                         FROM agent_action a JOIN members m ON a.name = m.name
                         WHERE a.current_time >= DATE(?1, '-1 month', 'localtime')
-                          AND a.current_time < DATE(?1, '-7 day', 'localtime')
+                          AND a.current_time < {mood_history_query.MOOD_CURVE_START_SQL}
                     )
                 )
                 ORDER BY observed_at, operator_name, observation_id
@@ -1194,7 +1262,7 @@ def get_mood_ratios(*, include_work_rest=True):
                 f"""
                 SELECT a.*
                 FROM agent_action a JOIN ({members}) m ON a.name = m.name
-                WHERE a.current_time >= DATE(?1, '-7 day', 'localtime')
+                WHERE a.current_time >= {mood_history_query.MOOD_CURVE_START_SQL}
                   AND {curve}
                 ORDER BY a.agent_group DESC, a.current_time, a.name, a.rowid
                 """,
@@ -1280,12 +1348,11 @@ def save_trading_info(func):
                 result = func(*args, **kwargs)
 
                 if result:
-                    dubai_tz = pytz.timezone("Asia/Dubai")
                     cursor.execute(
                         "INSERT INTO trading_history VALUES (?, ?, ?, ?)",
                         (
                             int(result.time.timestamp()),
-                            result.time.astimezone(dubai_tz).date(),
+                            result.time.astimezone(SERVER_ZONE).date().isoformat(),
                             result.buff,
                             result.price,
                         ),
@@ -1306,19 +1373,16 @@ def save_trading_info(func):
 
 
 def get_trading_history(start_date: str, end_date: str):
-    if start_date == "" or end_date == "":
-        pass
-    dubai_tz = pytz.timezone("Asia/Dubai")
-    dubai_start = dubai_tz.localize(datetime.strptime(start_date, "%Y-%m-%d"))
-    dubai_end = (
-        dubai_tz.localize(datetime.strptime(end_date, "%Y-%m-%d"))
+    server_start = datetime.strptime(start_date, "%Y-%m-%d").replace(tzinfo=SERVER_ZONE)
+    server_end = (
+        datetime.strptime(end_date, "%Y-%m-%d").replace(tzinfo=SERVER_ZONE)
         + timedelta(days=1)
         - timedelta(seconds=1)
     )
     local_tz = get_localzone()
 
-    start_dt = dubai_start.astimezone(local_tz)
-    end_dt = dubai_end.astimezone(local_tz)
+    start_dt = server_start.astimezone(local_tz)
+    end_dt = server_end.astimezone(local_tz)
 
     start_timestamp = int(start_dt.timestamp())
     end_timestamp = int(end_dt.timestamp())

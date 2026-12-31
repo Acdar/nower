@@ -1,4 +1,5 @@
 <script setup>
+import { tipProps } from '@/utils/hoverTips'
 import { storeToRefs } from 'pinia'
 import { NTag, NCheckbox } from 'naive-ui'
 import axios from 'axios'
@@ -64,6 +65,21 @@ onBeforeUnmount(() => {
   activityRequest += 1
 })
 
+async function loadOrundumEfficiency(request, options) {
+  if (!options.some((option) => !option.preloaded && option.materials?.length)) return
+  try {
+    const { data } = await axios.get(`${import.meta.env.VITE_HTTP_URL}/stage/orundum-efficiency`)
+    if (request !== activityRequest) return
+    latestActivityOptions.value = options.map((option) => {
+      const rate = data?.[option.value]
+      if (option.preloaded || !Number.isFinite(rate) || rate <= 0) return option
+      return { ...option, efficiencyHint: `搓玉 ${rate} 玉/理智` }
+    })
+  } catch {
+    // 效率数据不可用时保留已加载的本地关卡和库存。
+  }
+}
+
 async function loadLatestActivityStages() {
   const request = ++activityRequest
   activityLoading.value = true
@@ -72,6 +88,7 @@ async function loadLatestActivityStages() {
     const response = await axios.get(`${import.meta.env.VITE_HTTP_URL}/stage/latest-activity`)
     if (request !== activityRequest) return
     latestActivityOptions.value = Array.isArray(response.data) ? response.data : []
+    void loadOrundumEfficiency(request, latestActivityOptions.value)
   } catch {
     if (request !== activityRequest) return
     latestActivityOptions.value = []
@@ -165,7 +182,9 @@ const medicineDateHelp = computed(
     }限制，仍受关卡库存上限和任务时间限制；游戏日结束后自动清空。`
 )
 
-const stageOptions = computed(() => buildStageOptions(latestActivityOptions.value))
+const stageOptions = computed(() =>
+  buildStageOptions(latestActivityOptions.value, stage_plan_runner.value)
+)
 
 // 根据开关过滤关卡选项
 function filteredStageOptions(weekday) {
@@ -176,7 +195,7 @@ function filteredStageOptions(weekday) {
 }
 
 function createTag(label) {
-  return createStageOption(label)
+  return createStageOption(label, stage_plan_runner.value)
 }
 
 // 关卡的主要掉落：活动关来自资源包，其余关卡来自库存选关读到的关卡数据，当期剿灭是合成玉。
@@ -214,7 +233,8 @@ function stageIconNodes(stage) {
 function renderStageOption(option) {
   return h('span', { class: 'weekly-stage-option' }, [
     ...stageIconNodes(option.value),
-    option.label
+    option.label,
+    option.efficiencyHint && h('span', { class: 'weekly-stage-efficiency' }, option.efficiencyHint)
   ])
 }
 
@@ -223,6 +243,7 @@ function renderStageTag(plan) {
     h(
       NTag,
       {
+        ...tipProps(option.efficiencyHint),
         class: stageIcons(option.value).length ? 'weekly-stage-tag' : undefined,
         type: isToday(plan.weekday) ? 'primary' : 'default',
         closable: true,
@@ -430,7 +451,7 @@ function cancelCopyDialogLongPress() {
     <section class="weekly-week" aria-labelledby="weekly-week-title">
       <div class="weekly-week-head">
         <h4 id="weekly-week-title" class="weekly-section-title">每天的关卡</h4>
-        <span class="weekly-plan-tag" :title="`随方案“${planName}”保存`">
+        <span class="weekly-plan-tag" v-bind="tipProps(`随方案“${planName}”保存`)">
           <span class="weekly-visually-hidden">方案</span>
           <n-icon :component="DocumentTextOutline" :size="12" aria-hidden="true" />
           {{ planName }}
@@ -457,7 +478,7 @@ function cancelCopyDialogLongPress() {
               :key="mode.value"
               :type="editorMode === mode.value ? 'primary' : 'default'"
               :secondary="editorMode === mode.value"
-              :title="`${mode.label}视图`"
+              :data-tip="`${mode.label}视图`"
               :aria-label="`${mode.label}视图`"
               :aria-pressed="editorMode === mode.value"
               @click="editorMode = mode.value"
@@ -488,7 +509,7 @@ function cancelCopyDialogLongPress() {
                 <span
                   class="weekday-pill"
                   :class="{ 'weekday-pill--today': isToday(plan.weekday) }"
-                  :title="isToday(plan.weekday) ? '今天' : undefined"
+                  v-bind="tipProps(isToday(plan.weekday) ? '今天' : undefined)"
                 >
                   {{ plan.weekday }}
                 </span>
@@ -636,7 +657,7 @@ function cancelCopyDialogLongPress() {
     <section class="weekly-inventory" aria-labelledby="weekly-inventory-title">
       <div class="weekly-section-head">
         <h4 id="weekly-inventory-title" class="weekly-section-title">库存选关</h4>
-        <span class="weekly-plan-tag" :title="`随方案“${planName}”保存`">
+        <span class="weekly-plan-tag" v-bind="tipProps(`随方案“${planName}”保存`)">
           <span class="weekly-visually-hidden">方案</span>
           <n-icon :component="DocumentTextOutline" :size="12" aria-hidden="true" />
           {{ planName }}
@@ -658,12 +679,8 @@ function cancelCopyDialogLongPress() {
       :mask-closable="false"
     >
       <n-space vertical :size="12">
-        <div>
-          关卡：<b>{{ formatStageLabel(copyStageValue) }}</b>
-        </div>
-        <div>
-          来源日期：<b>{{ copySourceWeekday }}</b>
-        </div>
+        <div>关卡：<b>{{ formatStageLabel(copyStageValue) }}</b></div>
+        <div>来源日期：<b>{{ copySourceWeekday }}</b></div>
         <n-checkbox
           :checked="copyTargetDays.length === WEEKDAYS.length"
           :indeterminate="copyTargetDays.length > 0 && copyTargetDays.length < WEEKDAYS.length"
@@ -1034,6 +1051,11 @@ function cancelCopyDialogLongPress() {
 
 .weekly-stage-icon + .weekly-stage-icon {
   margin-left: -8px;
+}
+
+.weekly-stage-efficiency {
+  margin-left: 0.6em;
+  font-variant-numeric: tabular-nums;
 }
 
 .weekly-stage-option {

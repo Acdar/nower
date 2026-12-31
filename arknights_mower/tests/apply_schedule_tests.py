@@ -1,5 +1,6 @@
 """Offline task restart through the authenticated plan application route."""
 
+from datetime import date
 from threading import Event
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -43,6 +44,11 @@ def application(monkeypatch, tmp_path):
         "operators": {"阿米娅": SimpleNamespace(mood=13, current_room="central")},
         "dorm": [{"name": "能天使", "position": ("dormitory_1", 2)}],
         "tasks": [SchedulerTask(task_type=TaskTypes.SHIFT_OFF)],
+        "party_time": None,
+        "daily_visit_friend": date.min,
+        "daily_report": date.min,
+        "daily_skland": date.min,
+        "daily_mail": date.min,
         "task_count": 7,
     }
     snapshot = Mock(return_value=saved)
@@ -87,6 +93,11 @@ def apply(application, token="apply-test"):
 def test_application_stops_worker_then_starts_mode_one_without_process_restart(
     application,
 ):
+    waiting = SchedulerTask(
+        task_type=TaskTypes.SHIFT_ON, task_plan={"central": ["阿米娅"]}
+    )
+    waiting.group_shift_waiting = {"旧组"}
+    application.saved["waiting_group_shifts"] = [waiting]
     response = apply(application)
 
     assert response.status_code == 200
@@ -96,10 +107,13 @@ def test_application_stops_worker_then_starts_mode_one_without_process_restart(
     assert task_view.mower_thread is application.new_worker
     resumed = application.thread_factory.call_args.kwargs["args"][0]
     assert resumed["tasks"] == []
+    assert resumed["waiting_group_shifts"] == []
     assert resumed["operators"] == application.saved["operators"]
     assert resumed["dorm"] == application.saved["dorm"]
     assert resumed["task_count"] == 7
-    assert record.load_state()["tasks"][0].type == TaskTypes.SHIFT_OFF
+    before_checkpoint = record.load_state()
+    assert before_checkpoint["tasks"][0].type == TaskTypes.SHIFT_OFF
+    assert before_checkpoint["waiting_group_shifts"][0].plan == waiting.plan
     assert not config.stop_mower.is_set()
     application.launch.assert_not_called()
     application.shutdown.assert_not_called()

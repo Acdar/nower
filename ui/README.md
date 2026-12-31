@@ -31,6 +31,14 @@ Mower 的 Vue 3 前端运行在桌面 WebView 和浏览器中。可以先[用示
 
 先按[根目录部署说明](../README.md#源码部署)准备 Python、Node.js、依赖和前端初始构建。以下以 Windows PowerShell 为例；其他系统使用根目录说明中的虚拟环境解释器。
 
+### 构建收益演算模块
+
+正式发布和 Docker 镜像随 WebUI 提供收益演算加速模块。源码构建可用 rustup 安装稳定版 Rust，[工具链配置](../native/riic/rust-toolchain.toml)会为演算模块准备 `wasm32-unknown-unknown` 目标。在 `ui/` 运行 `npm run build` 时，Vite 使用 [Cargo 锁文件](../native/riic/Cargo.lock)编译模块。开发服务器默认使用旧版模拟。设置环境变量 `MOWER_RIIC_ENGINE=wasm` 可在开发或构建时强制编译，编译失败会中止。未设置时，本地构建遇到编译失败会提示并保留旧版模拟。GitHub Actions 的生产构建默认要求编译成功，供中转发布流程预先计算加速版的构建标识。显式设置 `MOWER_RIIC_ENGINE=ts` 可跳过编译。
+
+只包含旧版模拟的构建可以直接在本地使用。官方中转默认发布加速版资源，旧版构建有独立标识，只有另行发布对应的资源清单后才能通过中转打开。使用正式版时，勾选「使用旧版模拟」即可切换演算方式，无需重新构建。
+
+从仓库根目录运行 `cargo test --locked --lib --manifest-path native/riic/Cargo.toml` 检查调度和生产。完成带加速模块的生产构建后，从 `ui/` 运行 `node scripts/checkIncomeWasm.mjs`，用同一份完整排班对照两个 Worker 的理论收益和固定种子抽单。演算和回退规则见[排班编辑器说明](../docs/subsystems/plan-editor.md#income-export)。
+
 ### 使用示例数据预览
 
 多开管理器可运行 `npm run preview:manager`，打开 `http://127.0.0.1:5188/manager/preview.html`。此入口只在本地开发的 `manager-preview` 模式启用，使用内存中的示例实例与连接测试结果，不读取用户配置、不连接设备。可检查实例搜索、筛选、选择和启停，以及设备检测、选择、测试和保存流程；未实现的操作会提示不在预览范围内。
@@ -43,8 +51,12 @@ npm run preview:mock
 
 打开[离线预览](http://127.0.0.1:5179/?window_shell=1)，可以看到 64 行日志、五项任务和标有“离线预览 · 示例截图”的截图。预览使用实际页面组件，在浏览器内存中保存示例数据和设置编辑，刷新后恢复。预览会拦截接口和 WebSocket 请求，未提供的操作会返回拒绝结果。
 
+养成规划页面提供 26 位干员的练度、计划、材料和公开样本，可切换总览、干员、材料和统计视图。公招统计页面提供四个公招位的状态、人力办公室与中枢和宿舍的轮换安排、历史统计、公招位使用情况和稀有标签手动选择示例，可切换总览、招募结果、标签统计、公招计算和记录视图。
+
 | 预览参数 | 可以检查的效果 |
 | --- | --- |
+| `manual=0` | 关闭公招待处理示例。 |
+| `empty=1` | 查看公招统计没有数据时的页面。 |
 | `watermark=0` | 在本次预览中隐藏示例水印，实际设置保持不变。 |
 | `latency=800` | 示例接口和日志连接延迟 800 毫秒响应，最多 10 秒。加上 `window_theme=dark` 可从启动第一帧检查深色窗口。 |
 | `mower_version=4.1.6` | 按给定版本号显示侧栏徽标，可比较正式版、公测版和开发版的颜色。 |
@@ -141,6 +153,7 @@ npm run dev
 | 排班验证                                   | [plan.js](src/stores/plan.js)                                                                                                                                                                                                                                                                                                                                                         | [planValidation.test.js](src/stores/planValidation.test.js)                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | 养成规划工作区 | [MasteryRecommendation.vue](src/pages/MasteryRecommendation.vue)、[growth/](src/growth/)、[GrowthCraftingOrder.vue](src/components/GrowthCraftingOrder.vue)、[growth-planning.md](../docs/subsystems/growth-planning.md#workspace-views) | [MasteryRecommendation.test.js](src/pages/MasteryRecommendation.test.js)、[growthFormatters.test.js](src/growth/growthFormatters.test.js)、[growthRecommendation.test.js](src/growth/growthRecommendation.test.js)、[GrowthOperatorCard.test.js](src/growth/GrowthOperatorCard.test.js)、[GrowthCraftingOrder.test.js](src/components/GrowthCraftingOrder.test.js)、[preview/mock.test.js](preview/mock.test.js) |
 | 仓库 | [depot.vue](src/pages/depot.vue)、[DepotBaselinePicker.vue](src/components/DepotBaselinePicker.vue)、[depot_inventory.js](src/utils/depot_inventory.js) | [depot.test.js](src/pages/depot.test.js)、[depot_inventory.test.js](src/utils/depot_inventory.test.js) |
+| 公招统计与手动选择 | [RecruitmentStats.vue](src/pages/RecruitmentStats.vue)、[recruitment/](src/recruitment/)、[recruitment.md](../docs/subsystems/recruitment.md#manual-tag-selection) | [RecruitmentStats.test.js](src/pages/RecruitmentStats.test.js)、[RecruitOverview.test.js](src/recruitment/RecruitOverview.test.js)、[RecruitSlotBoard.test.js](src/recruitment/RecruitSlotBoard.test.js)、[RecruitBaseStaffing.test.js](src/recruitment/RecruitBaseStaffing.test.js)、[RecruitManualPanel.test.js](src/recruitment/RecruitManualPanel.test.js)、[RecruitCalculator.test.js](src/recruitment/RecruitCalculator.test.js)、[calculator.test.js](src/recruitment/calculator.test.js)、[baseStaffing.test.js](src/recruitment/baseStaffing.test.js)、[events.test.js](src/recruitment/events.test.js)、[preview/recruitment.test.js](preview/recruitment.test.js) |
 
 从 `ui/` 执行与改动有关的测试，例如：
 
@@ -158,11 +171,9 @@ npm test -- src/utils/deviceSettings.test.js src/components/DeviceSettings.test.
 npm run lint:check
 ```
 
-[ESLint 配置](eslint.config.js)检查 `.vue`、`.js`、`.jsx`、`.cjs` 和 `.mjs` 文件，使用 JavaScript recommended 与 Vue essential 规则。配置继续读取 [.gitignore](.gitignore) 中的忽略规则，并忽略隐藏文件和目录；浏览器源码与 Node 构建脚本分别使用对应的全局变量。
+[Oxlint](.oxlintrc.json) 检查独立的 JavaScript 和 TypeScript 文件。[ESLint](eslint.config.js) 检查 Vue 模板和组件脚本，保留 Vue essential 规则、TypeScript 解析器和未使用变量检查。两者共用图标导入规则，图标路径使用 `@vicons/<pkg>/es/<Icon>`。
 
-ESLint 使用 TypeScript 解析器检查 Vue 文件中的 TypeScript 脚本，并检查未使用的变量。独立 `.ts` 文件不在 ESLint 配置的检查范围内。
-
-需要自动修复时执行 `npm run lint`，完成后审阅文件差异并运行受影响组件或工具的定向测试。格式检查和整理继续使用 Prettier。
+执行 `npm run lint` 可自动修复部分问题。[Oxfmt](.oxfmtrc.json) 负责格式化，在 `ui/` 运行 `npm run format:check` 检查格式，运行 `npm run format` 整理代码。两条格式化命令和 Oxlint 都跳过按来源摘要维护的 `src/riic/vendor/`。修改后审阅差异并运行受影响组件或工具的定向测试。
 
 ## 构建与打包
 

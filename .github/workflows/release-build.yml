@@ -56,6 +56,7 @@ permissions:
   contents: read
 
 env:
+  MOWER_RIIC_ENGINE: wasm
   PYINSTALLER_VERSION: "6.22.2"
   UPX_VERSION: "5.2.0"
   UPX_WINDOWS_SHA256: "b471ebf1b7f20f4a89150264ed9a008a2a5bfd247f3c6d1184a75bb59ca08f5d"
@@ -257,12 +258,14 @@ jobs:
           python -m ruff format --check .
       - name: Check GitHub Actions workflows
         uses: rhysd/actionlint@v1.7.12
+      - name: Enable the WebAssembly target for income simulation
+        run: rustup target add wasm32-unknown-unknown
       - name: Install frontend dependencies
         working-directory: ui
         run: npm ci
       - name: Run frontend regressions and build
         working-directory: ui
-        run: npm test && npm run build
+        run: npm test && npm run build && node scripts/checkIncomeWasm.mjs
 
   validate-release:
     name: Test release commit
@@ -355,6 +358,8 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
+      - name: Enable the WebAssembly target for income simulation
+        run: rustup target add wasm32-unknown-unknown
       - name: Build frontend
         working-directory: ui
         run: npm ci
@@ -426,21 +431,38 @@ jobs:
         shell: bash
         env:
           PYTHONUTF8: "1"
+          MOWER_DATA_DIR: ${{ runner.temp }}/mower-smoke-data
         run: |
           python - <<'PY'
+          import ctypes
+          import os
+          import subprocess
           from pathlib import Path
-          from PyInstaller.archive.readers import CArchiveReader
+          from PyInstaller.archive.readers import CArchiveReader, ZlibArchiveReader
 
           root = Path("dist/mower")
-          sources = root / "_internal/arknights_mower"
+          internal = (root / "_internal").resolve()
+          with os.add_dll_directory(internal):
+              ctypes.WinDLL(str(internal / "libzbar-64.dll"))
+              ctypes.WinDLL(str(internal / "onnxruntime/capi/onnxruntime_pybind11_state.pyd"))
+          for name in ("webview_ui.py", "server.py"):
+              if not (internal / name).is_file():
+                  raise SystemExit(f"Missing shared source: {name}")
+          sources = internal / "arknights_mower"
           for name in ("__init__.py", "utils/manager_instances.py", "utils/software_update_worker.py"):
               if not (sources / name).is_file():
                   raise SystemExit(f"Missing shared source: {name}")
+          modules = ZlibArchiveReader(str(internal / "mower.pyz"), check_pymagic=True).toc
+          if not {"webview", "onnxruntime"} <= modules.keys():
+              raise SystemExit("Missing modules in the shared Python archive")
+          if any(module.partition(".")[0] in {"arknights_mower", "webview_ui", "server"} for module in modules):
+              raise SystemExit("Shared Python archive duplicates Mower sources")
           for name in ("mower.exe", "多开管理器.exe"):
-              modules = CArchiveReader(str(root / name)).open_embedded_archive("PYZ.pyz").toc
-              bundled = sorted(module for module in modules if module.partition(".")[0] == "arknights_mower")
-              if bundled:
-                  raise SystemExit(f"{name} embeds shared project modules: {', '.join(bundled)}")
+              executable = root / name
+              if CArchiveReader(str(executable)).open_embedded_archive("PYZ.pyz").toc:
+                  raise SystemExit(f"{name} embeds Python modules")
+              subprocess.run([executable, "--repair-permissions", "--help"], check=True, timeout=60)
+          subprocess.run([root / "mower.exe", "--check-recognition-models"], check=True, timeout=60)
           PY
 
       - name: Verify asInvoker manifests
@@ -474,10 +496,26 @@ jobs:
           PY
 
       - name: Package into zip
-        shell: pwsh
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          $version = "${{ needs.prepare.outputs.version }}"
-          Compress-Archive -Path dist/mower -DestinationPath "dist/arknights-mower_${version}_windows_x64.zip"
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
+
+          root = Path("dist/mower")
+          target = root.parent / f"arknights-mower_{os.environ['VERSION']}_windows_x64.zip"
+          with ZipFile(target, "w") as archive:
+              for path in sorted(root.rglob("*")):
+                  if not path.is_file():
+                      continue
+                  entry = ZipInfo.from_file(path, path.relative_to(root.parent))
+                  # OTA compares modes too. Compress-Archive's missing mode defaults to 0644.
+                  entry.external_attr = 0o100644 << 16
+                  archive.writestr(entry, path.read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
+          PY
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
@@ -569,6 +607,8 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
+      - name: Enable the WebAssembly target for income simulation
+        run: rustup target add wasm32-unknown-unknown
       - name: Build frontend
         working-directory: ui
         run: npm ci
@@ -593,6 +633,8 @@ jobs:
           tar -czf "dist/arknights-mower_${version}_linux_${{ matrix.arch }}.tar.gz" -C dist mower
 
       - name: Smoke check package
+        env:
+          MOWER_DATA_DIR: ${{ runner.temp }}/mower-smoke-data
         run: |
           set -euo pipefail
           version="${{ needs.prepare.outputs.version }}"
@@ -602,6 +644,10 @@ jobs:
           tar -xzf "${pkg}" -C smoke
           # 主程序存在且带可执行权限
           test -x smoke/mower/mower
+          test -s smoke/mower/_internal/mower.pyz
+          timeout 60s smoke/mower/mower --check-recognition-models
+          # Help loads the manager's importer and exits before any Windows API call.
+          timeout 60s smoke/mower/多开管理器 --repair-permissions --help >/dev/null
           test -x smoke/mower/_internal/platform-tools/adb
           smoke/mower/_internal/platform-tools/adb version
           # 必备资源存在（PyInstaller 目录布局随版本变化，用 find 兜底）
@@ -741,6 +787,8 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
 
+      - name: Enable the WebAssembly target for income simulation
+        run: rustup target add wasm32-unknown-unknown
       - name: Build frontend
         working-directory: ui
         run: npm ci
@@ -755,13 +803,18 @@ jobs:
           mkdir -p "${MOWER_DATA_DIR}"
           python - <<'PYEOF'
           import os
+          import plistlib
           import signal
           import subprocess
           import time
           from pathlib import Path
 
           def smoke(executable, seconds, require_ready=False):
-              binary = f"./mower.app/Contents/MacOS/{executable}"
+              bundle = Path("dist") / f"{executable}.app"
+              with (bundle / "Contents/Info.plist").open("rb") as stream:
+                  if plistlib.load(stream).get("CFBundleExecutable") != executable:
+                      raise SystemExit(f"::error::{bundle} 默认入口必须是 {executable}")
+              binary = f"./{executable}.app/Contents/MacOS/{executable}"
               env = os.environ.copy()
               ready_file = Path(env["MOWER_DATA_DIR"]) / f"{executable}.ready"
               ready_file.unlink(missing_ok=True)
@@ -799,10 +852,10 @@ jobs:
                           pass
                       process.wait(timeout=10)
 
-          # manager 是 Info.plist 中双击 .app 时真正执行的入口；mower 是其拉起的
-          # 主程序。两者都要冒烟，避免只测内部二进制却漏掉默认入口。
-          smoke("manager", 30, require_ready=True)
+          # 双击 .app 应直接进入单实例，多开管理器仍可单独启动。
+          subprocess.run(["dist/mower.app/Contents/MacOS/mower", "--check-recognition-models"], check=True, timeout=60)
           smoke("mower", 20)
+          smoke("manager", 30, require_ready=True)
           PYEOF
 
       - name: Verify app bundle after smoke launch
@@ -817,6 +870,7 @@ jobs:
           done
 
           python scripts/check_macos_app.py dist/mower.app --arch ${{ matrix.macho }}
+          python scripts/check_macos_app.py dist/manager.app --arch ${{ matrix.macho }}
           dist/mower.app/Contents/Frameworks/platform-tools/adb version
 
       - name: Package into DMG
@@ -825,16 +879,26 @@ jobs:
 
           version="${{ needs.prepare.outputs.version }}"
           dmg_path="dist/arknights-mower_${version}_macos_${{ matrix.arch }}.dmg"
-          dmg_root="$(mktemp -d "${RUNNER_TEMP}/mower-dmg.XXXXXX")"
+          work="$(mktemp -d "${RUNNER_TEMP}/mower-dmg.XXXXXX")"
+          dmg_root="${work}/root"
+          apps="${dmg_root}/arknights_mower"
+          mkdir -p "${apps}" "${work}/mount"
 
-          ditto dist/mower.app "${dmg_root}/mower.app"
+          ditto dist/mower.app "${apps}/mower.app"
+          ditto dist/manager.app "${apps}/manager.app"
           ln -s /Applications "${dmg_root}/Applications"
+          # 已发布的更新器从镜像根目录读取 mower.app。-srcfolder 不保留链接的隐藏标记。
+          ln -s arknights_mower/mower.app "${dmg_root}/mower.app"
           hdiutil create \
             -volname "arknights-mower ${version}" \
             -srcfolder "${dmg_root}" \
-            -ov \
-            -format UDZO \
-            "${dmg_path}"
+            -format UDRW "${work}/staging.dmg"
+          hdiutil attach -nobrowse -mountpoint "${work}/mount" "${work}/staging.dmg"
+          trap 'hdiutil detach "${work}/mount"' EXIT
+          chflags -h hidden "${work}/mount/mower.app"
+          hdiutil detach "${work}/mount"
+          trap - EXIT
+          hdiutil convert "${work}/staging.dmg" -ov -format UDZO -o "${dmg_path}"
           hdiutil verify "${dmg_path}"
 
       - name: Upload artifact
@@ -870,6 +934,8 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - name: Inject version from tag
         run: python scripts/inject_version.py "${{ needs.prepare.outputs.version }}"
+      - name: Enable the WebAssembly target for income simulation
+        run: rustup target add wasm32-unknown-unknown
       - name: Build shared WebUI
         working-directory: ui
         run: npm ci && npm run build

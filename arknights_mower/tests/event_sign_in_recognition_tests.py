@@ -105,7 +105,7 @@ def test_seek_left_uses_scrollbar_when_claimed_rewards_look_identical(
 
     solver = object.__new__(EventSignInSolver)
     solver.deadline = time.monotonic() + 180
-    solver.activity_days = 7
+    solver.activity_days = (7, 5)
     solver.recog = SimpleNamespace(
         img=frame("seven_day_identical_rewards_right_20261116"),
         check_announcement=lambda: (1870, 152),
@@ -283,6 +283,40 @@ def test_a_missed_middle_numeral_retains_an_unconfirmed_card_instead_of_hiding_i
     ]
 
 
+@pytest.mark.parametrize("scale", [1, 2])
+@pytest.mark.parametrize(
+    "name,blur,first",
+    [
+        ("ten_receipt_one", False, (1, True)),
+        ("ten_receipt_before", False, (None, False)),
+        ("ten_receipt_before", True, (None, False)),
+    ],
+)
+def test_resampled_card_needs_a_visible_check_mark_when_the_first_day_is_unreadable(
+    name, blur, first, scale, local_ocr
+):
+    original = frame(name)
+    if blur:
+        # 保留勾形的大致亮暗分布，去掉可以确认领取标记的细节。
+        mark = frame("ten_receipt_two")[219:420, 489:635]
+        original[219:420, 489:635] = cv2.GaussianBlur(mark, (0, 0), 8)
+    small = cv2.resize(original, None, fx=0.9, fy=0.9, interpolation=cv2.INTER_AREA)
+    image = cv2.resize(small, (original.shape[1] * scale, original.shape[0] * scale))
+    progress = detect_progress(image)
+    result, _ = local_ocr(cropimg(image, progress.day_scope), use_cls=False)
+    # 只保留右侧三张卡的日数，首张卡必须由实际领取标记判定。
+    result = [row for row in result if row[1].strip() in ("2", "3", "4")]
+
+    cards = read_cards(image, progress, result)
+
+    assert [(card.day, card.claimed) for card in cards] == [
+        first,
+        (2, False),
+        (3, False),
+        (4, False),
+    ]
+
+
 def test_low_confidence_and_out_of_range_numbers_do_not_provide_claim_positions():
     progress = detect_progress(frame("ten_receipt_before"))
     box = [[10, 10], [40, 10], [40, 70], [10, 70]]
@@ -299,6 +333,21 @@ def glyph_panel(*, light=False):
     image = np.full((130, 1100, 3), background, dtype=np.uint8)
     progress = Progress(7, 7, (), ((0, 0), (1100, 130)), ((0, 0), (1100, 130)), 60, 1)
     return image, progress, foreground
+
+
+def test_missed_blue_day_numbers_are_read_from_the_new_year_headers(local_ocr):
+    image = frame("seven_day_new_year_headers_20261230")
+    progress = detect_progress(image)
+    assert progress is not None
+
+    rows = supplement_day_numbers(
+        image,
+        progress,
+        [],
+        lambda glyph, **options: local_ocr(glyph, use_cls=False, **options)[0],
+    )
+
+    assert list(day_positions(rows, progress)) == [4, 5, 6, 7]
 
 
 @pytest.mark.parametrize("light", [False, True])
@@ -419,14 +468,15 @@ def test_adjacent_components_of_a_two_digit_day_are_recognized_together():
     assert recognize.call_count == 1
 
 
-@pytest.mark.parametrize("score,claimed", [(0.89, False), (0.99, True)])
+@pytest.mark.parametrize(
+    "score,claimed", [(0.89, False), (float("inf"), False), (0.99, True)]
+)
 @pytest.mark.parametrize("offset", [-20, -8, 0, 10, 20])
 def test_offset_receipt_text_uses_confirmed_card_spacing_without_lowering_confidence(
-    score, claimed, offset, monkeypatch
+    score, claimed, offset
 ):
-    from arknights_mower.solvers import event_sign_in_recognition as vision
-
-    image = frame("ten_receipt_one")
+    # 用没有勾形的原始卡片单独验证文字证据。
+    image = frame("ten_receipt_before")
     progress = detect_progress(image)
     x0, _ = progress.day_scope[0]
     rows = []
@@ -447,8 +497,6 @@ def test_offset_receipt_text_uses_confirmed_card_spacing_without_lowering_confid
     rows.append(
         ([[left, 156], [right, 156], [right, 182], [left, 182]], "物资已领取", score)
     )
-    monkeypatch.setattr(vision, "_receipt_positions", lambda *_: [])
-
     cards = read_cards(image, progress, rows)
 
     assert [(card.day, card.claimed) for card in cards] == [
@@ -616,8 +664,25 @@ def test_actual_solver_assembles_real_panel_geometry_and_receipts(
     assert [(card.day, card.claimed) for card in page.cards] == expected
 
 
-def test_actual_solver_confirms_the_supplied_panel_with_day_seven_unclaimed(
-    local_ocr, monkeypatch
+@pytest.mark.parametrize(
+    "name,unlocked,first_day,expected",
+    [
+        (
+            "seven_day_seven_unclaimed_right_20261030",
+            7,
+            4,
+            [(4, True), (5, True), (6, True), (7, False)],
+        ),
+        (
+            "seven_day_new_year_claimed_20261230",
+            1,
+            1,
+            [(1, True), (2, False), (3, False), (4, False)],
+        ),
+    ],
+)
+def test_actual_solver_confirms_seven_day_progress_and_receipts(
+    name, unlocked, first_day, expected, local_ocr, monkeypatch
 ):
     from arknights_mower.solvers.event_sign_in import EventSignInSolver
     from arknights_mower.utils import config
@@ -627,7 +692,7 @@ def test_actual_solver_confirms_the_supplied_panel_with_day_seven_unclaimed(
     solver.activity_days = None
     solver.sleep = Mock()
     solver.recog = SimpleNamespace(
-        img=frame("seven_day_seven_unclaimed_right_20261030"),
+        img=frame(name),
         check_announcement=lambda: (1875, 152),
         update=Mock(),
     )
@@ -637,14 +702,9 @@ def test_actual_solver_confirms_the_supplied_panel_with_day_seven_unclaimed(
     page = solver._wait_panel()
 
     assert page is not None
-    assert (page.progress.total_days, page.progress.unlocked_days) == (7, 7)
-    assert page.first_day == 4
-    assert [(card.day, card.claimed) for card in page.cards] == [
-        (4, True),
-        (5, True),
-        (6, True),
-        (7, False),
-    ]
+    assert (page.progress.total_days, page.progress.unlocked_days) == (7, unlocked)
+    assert page.first_day == first_day
+    assert [(card.day, card.claimed) for card in page.cards] == expected
     assert solver.recog.update.call_count == 2
 
 
@@ -656,7 +716,7 @@ def test_real_claimed_four_day_prefix_can_be_rechecked_without_reward_clicks(
 
     solver = object.__new__(EventSignInSolver)
     solver.deadline = time.monotonic() + 180
-    solver.activity_days = 7
+    solver.activity_days = (7, 4)
     solver.claimed_days = set()
     solver.attempted_days = set()
     solver.swipe_noinertia = Mock()
@@ -694,15 +754,16 @@ def test_real_claimed_four_day_prefix_can_be_rechecked_without_reward_clicks(
     assert solver.attempted_days == set()
 
 
+@pytest.mark.parametrize("compress", [False, True])
 def test_clipped_receipt_does_not_relabel_cards_when_paging_toward_day_one(
-    local_ocr, monkeypatch
+    compress, local_ocr, monkeypatch
 ):
     from arknights_mower.solvers.event_sign_in import EventSignInSolver
     from arknights_mower.utils import config
 
     solver = object.__new__(EventSignInSolver)
     solver.deadline = time.monotonic() + 180
-    solver.activity_days = 10
+    solver.activity_days = (10, 8)
     solver.swipe_noinertia = Mock()
     solver.sleep = Mock()
     monkeypatch.setattr(config, "stop_mower", Event())
@@ -717,6 +778,13 @@ def test_clipped_receipt_does_not_relabel_cards_when_paging_toward_day_one(
     assert before.progress.unlocked_days == 8
 
     after = frame("celebration_eight_claimed_middle_20261108")
+    if compress:
+        encoded = cv2.imencode(
+            ".jpg",
+            cv2.cvtColor(after, cv2.COLOR_RGB2BGR),
+            [cv2.IMWRITE_JPEG_QUALITY, 75],
+        )[1]
+        after = cv2.cvtColor(cv2.imdecode(encoded, 1), cv2.COLOR_BGR2RGB)
     solver.recog.update = lambda: setattr(solver.recog, "img", after)
 
     moved = solver._move_page(before, 1)
@@ -736,7 +804,7 @@ def test_real_claimed_six_day_prefix_keeps_overlap_despite_card_crop_rounding(
 
     solver = object.__new__(sign_in.EventSignInSolver)
     solver.deadline = time.monotonic() + 180
-    solver.activity_days = 7
+    solver.activity_days = (7, 6)
     solver.claimed_days = set()
     solver.attempted_days = set()
     solver.swipe_noinertia = Mock()

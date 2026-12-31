@@ -1,4 +1,5 @@
 <script setup>
+import { tipProps } from '@/utils/hoverTips'
 import { configurationLocation } from '@/configuration/catalog'
 import { publicAsset } from '@/utils/publicAsset'
 import { computed, inject, onMounted, onUnmounted, reactive, ref } from 'vue'
@@ -387,7 +388,7 @@ onUnmounted(() => {
               secondary
               :loading="exporting"
               :disabled="loading"
-              title="导出当前统计范围的全部记录与收益统计"
+              data-tip="导出当前统计范围的全部记录与收益统计"
               @click="exportExcel"
             >
               <template #icon><n-icon :component="DownloadOutline" /></template>
@@ -399,7 +400,7 @@ onUnmounted(() => {
               size="small"
               :loading="loading"
               aria-label="刷新回收站统计"
-              title="刷新回收站统计"
+              data-tip="刷新回收站统计"
               @click="load()"
             >
               <template #icon><n-icon :component="RefreshOutline" /></template>
@@ -595,10 +596,12 @@ onUnmounted(() => {
                 <div class="upload-state" aria-live="polite">
                   <span
                     :class="['upload-label', row.upload_status]"
-                    :title="
-                      row.upload_status === 'submitted'
-                        ? '请求已提交，接口不提供入库确认'
-                        : undefined
+                    v-bind="
+                      tipProps(
+                        row.upload_status === 'submitted'
+                          ? '请求已提交，接口不提供入库确认'
+                          : undefined
+                      )
                     "
                     >{{ uploadLabels[row.upload_status] || '待上传' }}</span
                   >
@@ -736,8 +739,12 @@ onUnmounted(() => {
                 <p>实际理智收益 = 各材料数量 × 当前材料理智价值，再求和。</p>
                 <p>
                   理论期望 = 材料总数 × {{ number(comparison.per_material, 4) }} 理智/件。
-                  单件期望与品质比例按普通池和额外池的权重及长期抽取比例计算，额外抽取率为
-                  {{ number(comparison.extra_rate, 6) }}。
+                  单件期望与品质比例按普通池和额外池的权重及长期抽取比例计算。
+                </p>
+                <p>
+                  普通池每件绿色材料积 650 分，蓝色积 500 分，紫色不积分。累计达到 10000
+                  分后积分清零，下一次产出由额外池替代普通池。平均每次普通抽取对应
+                  {{ number(comparison.extra_rate, 6) }} 次额外抽取。
                 </p>
                 <p>
                   进驻干员仅供回溯分析；收取次数不用于推算抽数或实际日产量，短期结果可能偏离期望。

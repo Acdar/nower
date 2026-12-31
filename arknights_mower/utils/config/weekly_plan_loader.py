@@ -253,7 +253,7 @@ class WeeklyPlanManager:
         return self._plan_keys(self._read_weekly_plans())
 
     def _read_selected_plan(self) -> str:
-        return self._read_state().get("active_weekly_plan", "").strip()
+        return (self._read_state().get("active_weekly_plan") or "").strip()
 
     def get_active_plan_key(self) -> str:
         return self._resolve_active_plan(self._read_selected_plan(), self.get_plans())
@@ -409,7 +409,12 @@ class WeeklyPlanManager:
         cached_end_times = raw_end_times if isinstance(raw_end_times, dict) else {}
         result = {}
         for key, plan_data in plans.items():
-            detected = self._activity_end_ts_for_plan_data(plan_data, stages)
+            _, stage_ends, _ = self._selected_activity_windows(
+                data, key, plan_data, stages
+            )
+            detected = self._activity_end_ts_for_plan_data(
+                plan_data, stages, stage_ends=stage_ends
+            )
             if detected is not None:
                 result[str(key)] = detected
                 continue
@@ -417,7 +422,7 @@ class WeeklyPlanManager:
                 cached = self._timestamp(cached_end_times.get(key))
             except ValueError:
                 cached = None
-            if cached is not None:
+            if cached is not None and not self._only_regular_stages(plan_data, stages):
                 result[str(key)] = cached
         return result
 
@@ -436,7 +441,7 @@ class WeeklyPlanManager:
         raw_fallbacks = data.get(self.ACTIVITY_FALLBACKS_KEY)
         fallbacks = dict(raw_fallbacks) if isinstance(raw_fallbacks, dict) else {}
         raw_end_times = data.get(self.ACTIVITY_FALLBACK_END_TIMES_KEY)
-        end_times = dict(raw_end_times) if isinstance(raw_end_times, dict) else {}
+        end_times = raw_end_times if isinstance(raw_end_times, dict) else {}
         raw_switch_times = data.get(self.ACTIVITY_FALLBACK_SWITCH_TIMES_KEY)
         switch_times = (
             dict(raw_switch_times) if isinstance(raw_switch_times, dict) else {}
@@ -448,13 +453,15 @@ class WeeklyPlanManager:
                 return False
         if target:
             fallbacks[source] = target
-            self._refresh_activity_windows(
+            stage_ends = self._refresh_activity_windows(
                 data,
                 source,
                 plans[source],
                 bind_switch=switch_time is not _UNSET and switch_time is not None,
             )
-            activity_end_ts = self._activity_end_ts_for_plan_data(plans[source])
+            activity_end_ts = self._activity_end_ts_for_plan_data(
+                plans[source], stage_ends=stage_ends
+            )
             if activity_end_ts is not None:
                 end_times[source] = activity_end_ts
             if switch_time is not _UNSET:
@@ -496,7 +503,31 @@ class WeeklyPlanManager:
                     result.append(stage.strip())
         return result
 
-    def _activity_end_ts_for_plan_data(self, plan_data, stages=None) -> int | None:
+    def _only_regular_stages(self, plan_data, stages) -> bool:
+        """只有逐关确认是主线、资源关或剿灭时，才能丢弃旧方案的结束时间。"""
+        selected = set(self._plan_stage_ids(plan_data))
+        if not selected:
+            return False
+        selected.discard("Annihilation")
+        if not selected:
+            return True
+        regular = set()
+        for stage in self._current_stages() if stages is None else stages:
+            code = stage.get("id") or stage.get("code")
+            if code not in selected:
+                continue
+            if stage.get("stageType") not in ("MAIN", "DAILY"):
+                return False
+            regular.add(code)
+        return selected == regular
+
+    def _activity_end_ts_for_plan_data(
+        self, plan_data, stages=None, *, stage_ends
+    ) -> int | None:
+        # 资源可能只包含部分关卡。已刷新的记录也包括仍在方案里的其他活动。
+        if stage_ends:
+            return max(stage_ends.values())
+
         from arknights_mower.data import stage_data_full
         from arknights_mower.utils.weekly_stage import activity_end_ts_for_stages
 
@@ -505,16 +536,13 @@ class WeeklyPlanManager:
             self._plan_stage_ids(plan_data),
         )
 
-    def _refresh_activity_windows(
-        self, data, key, plan_data, stages=None, *, now=None, bind_switch=False
-    ):
-        """保留所选活动关卡的结束时间，保存或调度时清理早于本期的切换时间。"""
+    def _selected_activity_windows(self, data, key, plan_data, stages):
+        """只对仍选中的关卡合并缓存与当前活动信息，不改动方案。"""
         from arknights_mower.data import stage_data_full
 
         selected = set(self._plan_stage_ids(plan_data))
         raw = data.get(self.ACTIVITY_STAGE_END_TIMES_KEY)
-        by_plan = dict(raw) if isinstance(raw, dict) else {}
-        previous = by_plan.get(key)
+        previous = raw.get(key) if isinstance(raw, dict) else None
         ends = (
             {
                 code: timestamp
@@ -525,6 +553,7 @@ class WeeklyPlanManager:
             else {}
         )
         starts = {}
+        current_ends = {}
         events = set()
         for stage in list(stage_data_full) if stages is None else stages:
             code = stage.get("id") or stage.get("code")
@@ -536,7 +565,7 @@ class WeeklyPlanManager:
             ):
                 end = window.get("endTs")
                 if type(end) is int and end > 0:
-                    ends[code] = end
+                    current_ends[code] = max(current_ends.get(code, 0), end)
                     start = window.get("startTs")
                     if type(start) is int and 0 < start < end:
                         starts[code] = min(start, starts.get(code, start))
@@ -547,6 +576,17 @@ class WeeklyPlanManager:
                             or stage.get("zoneNameSecond")
                             or code
                         )
+        # 同一关卡可能同时有原活动和复刻记录。本次资源也可能修正旧缓存中的结束时间。
+        ends.update(current_ends)
+        return starts, ends, events
+
+    def _refresh_activity_windows(
+        self, data, key, plan_data, stages=None, *, now=None, bind_switch=False
+    ):
+        """保留所选活动关卡的结束时间，保存或调度时清理早于本期的切换时间。"""
+        starts, ends, events = self._selected_activity_windows(
+            data, key, plan_data, stages
+        )
         if bind_switch:
             if not isinstance(data.get(self.SWITCH_EVENTS_KEY), dict):
                 data[self.SWITCH_EVENTS_KEY] = {}
@@ -555,6 +595,19 @@ class WeeklyPlanManager:
             )
         else:
             self._check_switch_activity(data, key, starts, ends, events, now)
+        # 旧预约可能只靠方案结束时间识别所属活动，确认归属后再清理。
+        cached = data.get(self.ACTIVITY_FALLBACK_END_TIMES_KEY)
+        if (
+            not ends
+            and isinstance(cached, dict)
+            and key in cached
+            and self._only_regular_stages(plan_data, stages)
+        ):
+            del cached[key]
+            if not cached:
+                del data[self.ACTIVITY_FALLBACK_END_TIMES_KEY]
+        raw = data.get(self.ACTIVITY_STAGE_END_TIMES_KEY)
+        by_plan = dict(raw) if isinstance(raw, dict) else {}
         if ends:
             by_plan[key] = ends
         else:
@@ -642,14 +695,21 @@ class WeeklyPlanManager:
         self, stages=None, now: int | None = None
     ) -> dict | None:
         """到达活动默认结束时间或用户设定时间后切换绑定方案。"""
-        source = self.get_active_plan_key()
-        target = self.get_activity_fallbacks().get(source)
-        if not source or not target:
+        data = self._read_weekly_plans()
+        source = self._resolve_active_plan(
+            self._read_selected_plan(), self._plan_keys(data)
+        )
+        fallbacks = self._activity_fallbacks(data)
+        target = fallbacks.get(source)
+        if not target:
             return None
 
-        plan_data = self.get_plan(source) or []
-        detected_end_ts = self._activity_end_ts_for_plan_data(plan_data, stages)
-        data = self._read_weekly_plans()
+        plan_data = data["plans"][source] or []
+        before = deepcopy(data)
+        current_ts = self._current_server_timestamp() if now is None else int(now)
+        stage_ends = self._refresh_activity_windows(
+            data, source, plan_data, stages, now=current_ts
+        )
         raw_end_times = data.get(self.ACTIVITY_FALLBACK_END_TIMES_KEY)
         end_times = dict(raw_end_times) if isinstance(raw_end_times, dict) else {}
         stored_end_ts = end_times.get(source)
@@ -657,48 +717,42 @@ class WeeklyPlanManager:
             stored_end_ts = int(stored_end_ts) if stored_end_ts is not None else None
         except (TypeError, ValueError):
             stored_end_ts = None
+        detected_end_ts = self._activity_end_ts_for_plan_data(
+            plan_data, stages, stage_ends=stage_ends
+        )
         activity_end_ts = (
             detected_end_ts if detected_end_ts is not None else stored_end_ts
-        )
-        before = deepcopy(data)
-        current_ts = self._current_server_timestamp() if now is None else int(now)
-        stage_ends = self._refresh_activity_windows(
-            data, source, plan_data, stages, now=current_ts
         )
         if detected_end_ts is not None and detected_end_ts != stored_end_ts:
             end_times[source] = detected_end_ts
             data[self.ACTIVITY_FALLBACK_END_TIMES_KEY] = end_times
-        if data != before:
-            self._write_weekly_plans(data)
-        custom_switch_ts = self.get_activity_fallback_switch_times().get(source)
-        switch_ts = custom_switch_ts or activity_end_ts
+        switch_ts = self._switch_times(data, fallbacks).get(source) or activity_end_ts
         if switch_ts is None or switch_ts > current_ts:
-            return None
-        if not self.set_active_plan(target):
+            if data != before:
+                self._write_weekly_plans(data)
             return None
 
         expired = {code for code, end in stage_ends.items() if end <= current_ts}
-        if expired and source in (data.get("plans") or {}):
-            cleaned = deepcopy(plan_data)
-            for day in cleaned:
+        if expired:
+            for day in plan_data:
                 if isinstance(day, dict):
                     day["stage"] = [
                         code for code in day.get("stage", []) if code not in expired
                     ]
-            data["plans"][source] = cleaned
             self._remove_activity_bindings(data, source, expired)
-            remaining_ends = self._refresh_activity_windows(
-                data, source, cleaned, stages
-            )
-            if remaining_ends:
-                end_times[source] = max(remaining_ends.values())
-            else:
-                end_times.pop(source, None)
-            if end_times:
-                data[self.ACTIVITY_FALLBACK_END_TIMES_KEY] = end_times
-            else:
-                data.pop(self.ACTIVITY_FALLBACK_END_TIMES_KEY, None)
-            self._write_weekly_plans(data)
+            stage_ends = self._refresh_activity_windows(data, source, plan_data, stages)
+
+        # 只有方案级过期时间时也要清掉已用过的时间，保留无法确认过期的关卡。
+        if stage_ends:
+            end_times[source] = max(stage_ends.values())
+        elif activity_end_ts is not None and activity_end_ts <= current_ts:
+            end_times.pop(source, None)
+        if end_times:
+            data[self.ACTIVITY_FALLBACK_END_TIMES_KEY] = end_times
+        else:
+            data.pop(self.ACTIVITY_FALLBACK_END_TIMES_KEY, None)
+        if not self._activate_plan(target, before, data):
+            return None
 
         result = {
             "source": source,
@@ -727,15 +781,70 @@ class WeeklyPlanManager:
             offset = 0
         return int(time.time()) + offset
 
-    def set_active_plan(self, key: str) -> bool:
-        key = (key or "").strip()
-        if not key or key not in self.get_plans():
+    def set_active_plan(self, key: str, *, source_inventory_config=_UNSET) -> bool:
+        before = self._read_weekly_plans()
+        return self._activate_plan(
+            (key or "").strip(),
+            before,
+            deepcopy(before),
+            source_inventory_config=source_inventory_config,
+        )
+
+    def _activate_plan(
+        self,
+        key,
+        before,
+        data,
+        *,
+        source_inventory_config=_UNSET,
+        inventory_config=_UNSET,
+    ):
+        """从修改前的方案列表确定来源，目标和库存校验通过后再保存。"""
+        if not key or key not in (data.get("plans") or {}):
             return False
         state = self._read_state()
-        state["active_weekly_plan"] = key
-        state["active_weekly_plan_revision"] = uuid4().hex
-        self._write_state(state)
-        self.sync_active_plan_to_config(key)
+        source = self._resolve_active_plan(
+            (state.get("active_weekly_plan") or "").strip(), self._plan_keys(before)
+        )
+        try:
+            for name, draft in (
+                (source, source_inventory_config),
+                (key, inventory_config),
+            ):
+                if draft is _UNSET:
+                    continue
+                if not name or not isinstance(draft, dict):
+                    return False
+                if not isinstance(data.get(self.INVENTORY_CONFIGS_KEY), dict):
+                    data[self.INVENTORY_CONFIGS_KEY] = {}
+                data[self.INVENTORY_CONFIGS_KEY][name] = (
+                    self._normalize_inventory_config(draft)
+                )
+            runtime = self._runtime_plan(data, key)
+        except (TypeError, ValueError):
+            return False
+
+        times = data.get(self.ACTIVITY_FALLBACK_SWITCH_TIMES_KEY)
+        if source != key and isinstance(times, dict) and source in times:
+            del times[source]
+            if not times:
+                del data[self.ACTIVITY_FALLBACK_SWITCH_TIMES_KEY]
+
+        self._write_state(
+            {
+                **state,
+                "active_weekly_plan": key,
+                "active_weekly_plan_revision": uuid4().hex,
+            }
+        )
+        if data != before:
+            try:
+                self._write_weekly_plans(data)
+            except Exception:
+                # 两个文件各自原子替换。周计划写入失败时还原选中方案和版本。
+                self._write_state(state)
+                raise
+        self._apply_runtime_plan(runtime)
         return True
 
     def create_or_update_plan(
@@ -748,78 +857,61 @@ class WeeklyPlanManager:
         source_inventory_config=_UNSET,
     ) -> bool:
         key = (key or "").strip()
-        if not key:
+        if not key or not isinstance(plan_data, list):
             return False
-        data = self._read_weekly_plans()
-        plans = data.get("plans") or {}
-        is_new = key not in plans
-        if create_only:
-            from arknights_mower.utils.config.conf import RegularTaskPart
+        before = self._read_weekly_plans()
+        data = deepcopy(before)
+        plans = data.setdefault("plans", {})
+        if create_only and key in plans:
+            return False
+        from arknights_mower.utils.config.conf import RegularTaskPart
 
-            if not is_new or (
-                inventory_config is not _UNSET
-                and not isinstance(inventory_config, dict)
-            ):
-                return False
-            try:
-                plan_data = [
-                    RegularTaskPart.MaaDailyPlan.model_validate(row).model_dump()
-                    for row in plan_data
-                ]
-            except ValidationError:
-                return False
-        raw_inventory_configs = data.get(self.INVENTORY_CONFIGS_KEY)
-        inventory_configs = (
-            dict(raw_inventory_configs)
-            if isinstance(raw_inventory_configs, dict)
-            else {}
-        )
         try:
-            if source_inventory_config is not _UNSET:
-                source_key = self.get_active_plan_key()
-                if source_key not in plans or not isinstance(
-                    source_inventory_config, dict
-                ):
-                    return False
-                inventory_configs[source_key] = self._normalize_inventory_config(
-                    source_inventory_config
-                )
-            if inventory_config is not _UNSET:
-                inventory_configs[key] = self._normalize_inventory_config(
-                    inventory_config
-                )
-            elif is_new:
-                inventory_configs[key] = self._empty_inventory_config()
-        except (TypeError, ValueError):
+            rows = [
+                RegularTaskPart.MaaDailyPlan.model_validate(row) for row in plan_data
+            ]
+        except ValidationError:
             return False
+        if create_only:
+            plan_data = [row.model_dump() for row in rows]
+        if key not in plans and inventory_config is _UNSET:
+            inventory_config = self._empty_inventory_config()
         plans[key] = plan_data
-        data["plans"] = plans
-        data[self.INVENTORY_CONFIGS_KEY] = inventory_configs
-        raw_fallbacks = data.get(self.ACTIVITY_FALLBACKS_KEY)
-        fallbacks = dict(raw_fallbacks) if isinstance(raw_fallbacks, dict) else {}
-        if key in fallbacks:
-            self._refresh_activity_windows(
+        if key in self._activity_fallbacks(data):
+            cached = data.get(self.ACTIVITY_STAGE_END_TIMES_KEY)
+            previous = cached.get(key) if isinstance(cached, dict) else None
+            stage_ends = self._refresh_activity_windows(
                 data, key, plan_data, now=self._current_server_timestamp()
             )
             raw_end_times = data.get(self.ACTIVITY_FALLBACK_END_TIMES_KEY)
             end_times = dict(raw_end_times) if isinstance(raw_end_times, dict) else {}
-            activity_end_ts = self._activity_end_ts_for_plan_data(plan_data)
+            activity_end_ts = self._activity_end_ts_for_plan_data(
+                plan_data, stage_ends=stage_ends
+            )
             if activity_end_ts is not None:
                 end_times[key] = activity_end_ts
+            elif isinstance(previous, dict) and previous:
+                # 删完最后一个活动关卡。旧配置只有方案结束时间时保留原值。
+                end_times.pop(key, None)
             if end_times:
                 data[self.ACTIVITY_FALLBACK_END_TIMES_KEY] = end_times
             else:
                 data.pop(self.ACTIVITY_FALLBACK_END_TIMES_KEY, None)
-        self._write_weekly_plans(data)
-        self.set_active_plan(key)
-        return True
+        return self._activate_plan(
+            key,
+            before,
+            data,
+            source_inventory_config=source_inventory_config,
+            inventory_config=inventory_config,
+        )
 
     def delete_plan(self, key: str) -> bool:
-        plans = self.get_plans()
+        before = self._read_weekly_plans()
+        plans = self._plan_keys(before)
         if len(plans) <= 1 or key not in plans:
             return False
-        active_before = self.get_active_plan_key()
-        data = self._read_weekly_plans()
+        active_before = self._resolve_active_plan(self._read_selected_plan(), plans)
+        data = deepcopy(before)
         del data["plans"][key]
         if self.GROWTH_CHIP_FARMING_KEY in data:
             settings = self._growth_chip_farming_settings(data)
@@ -887,40 +979,46 @@ class WeeklyPlanManager:
         else:
             data.pop(self.ACTIVITY_FALLBACK_SWITCH_TIMES_KEY, None)
         data[self.INVENTORY_CONFIGS_KEY] = inventory_configs
-        self._write_weekly_plans(data)
-
         if active_before == key:
-            remaining = list(data["plans"].keys())
-            if remaining:
-                self.set_active_plan(remaining[0])
+            return self._activate_plan(next(iter(data["plans"])), before, data)
+        self._write_weekly_plans(data)
         return True
 
-    def sync_active_plan_to_config(self, key: Optional[str] = None) -> bool:
-        from arknights_mower.utils import config
+    def _runtime_plan(self, data, key):
         from arknights_mower.utils.config.conf import (
             MaaStageLimitRule,
             MaaStageRatioRule,
             RegularTaskPart,
         )
 
-        active_key = key or self.get_active_plan_key()
-        plan_data = self.get_plan(active_key)
-        if plan_data is None:
-            return False
+        inventory = self._inventory_config(data, key)
+        return (
+            [RegularTaskPart.MaaDailyPlan(**row) for row in data["plans"][key]],
+            inventory["enabled"],
+            [MaaStageLimitRule(**rule) for rule in inventory["limit_rules"]],
+            [MaaStageRatioRule(**rule) for rule in inventory["ratio_rules"]],
+        )
 
+    @staticmethod
+    def _apply_runtime_plan(runtime):
+        from arknights_mower.utils import config
+
+        (
+            config.conf.maa_weekly_plan,
+            config.conf.maa_stage_inventory_enable,
+            config.conf.maa_stage_limit_rules,
+            config.conf.maa_stage_ratio_rules,
+        ) = runtime
+
+    def sync_active_plan_to_config(self, key: Optional[str] = None) -> bool:
+        data = self._read_weekly_plans()
+        active_key = key or self._resolve_active_plan(
+            self._read_selected_plan(), self._plan_keys(data)
+        )
+        if active_key not in (data.get("plans") or {}):
+            return False
         try:
-            weekly_plan = [RegularTaskPart.MaaDailyPlan(**item) for item in plan_data]
-            inventory_config = self.get_inventory_config(active_key)
-            limit_rules = [
-                MaaStageLimitRule(**rule) for rule in inventory_config["limit_rules"]
-            ]
-            ratio_rules = [
-                MaaStageRatioRule(**rule) for rule in inventory_config["ratio_rules"]
-            ]
-            config.conf.maa_weekly_plan = weekly_plan
-            config.conf.maa_stage_inventory_enable = inventory_config["enabled"]
-            config.conf.maa_stage_limit_rules = limit_rules
-            config.conf.maa_stage_ratio_rules = ratio_rules
+            self._apply_runtime_plan(self._runtime_plan(data, active_key))
             return True
         except Exception as exc:
             logger.error("failed to sync active weekly plan '%s': %s", active_key, exc)

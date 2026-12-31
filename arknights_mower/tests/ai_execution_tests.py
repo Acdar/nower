@@ -8,6 +8,7 @@ from threading import Event, Thread
 from unittest.mock import Mock
 
 import httpx
+import httpx2
 import pytest
 from langchain_core.messages import AIMessageChunk
 from openai import APIConnectionError, APITimeoutError
@@ -481,38 +482,17 @@ def test_summary_is_read_only_and_requires_explicit_adoption(runtime):
     assert store.read(identifier)["summary"] == ""
 
 
-@pytest.mark.parametrize("workflow", ["manual", "graph"])
-def test_legacy_model_workflows_cannot_bypass_confirmation(
-    runtime, monkeypatch, workflow
-):
-    from langchain_core.messages import AIMessage
-
-    _, agent, _, _, _ = runtime
+def test_legacy_chat_cannot_bypass_confirmation(runtime, monkeypatch):
+    _, agent, _, _, install = runtime
     write = Mock(side_effect=AssertionError("write bypassed confirmation"))
     monkeypatch.setitem(agent.tool_func_map, "submit_issue", write)
-    model = Mock()
-    responses = [
-        AIMessage(
-            content="",
-            tool_calls=[
-                {"name": "submit_issue", "args": {"description": "x"}, "id": "write"}
-            ],
-        ),
-        AIMessage(content="需要确认"),
-    ]
-    monkeypatch.setattr(agent, "build_llm", lambda *a, **k: model)
-    if workflow == "manual":
-        model.stream.side_effect = [iter([response]) for response in responses]
-        list(agent._run_manual_tool_loop(agent._build_messages("send"), "key"))
-        request = model.stream.call_args.args[0]
-    else:
-        if agent.StateGraph is None:
-            pytest.skip("optional graph dependency")
-        model.invoke.side_effect = responses
-        agent.build_workflow("key").invoke({"messages": agent._build_messages("send")})
-        request = model.invoke.call_args.args[0]
+    model = install(
+        [tool_call("submit_issue", {"description": "x"}, "write")],
+        [AIMessageChunk(content="需要确认")],
+    )
+    list(agent.ask_llm("send", api_key="key"))
     write.assert_not_called()
-    assert "未执行" in request[-1].content
+    assert "未执行" in model.inputs[-1][-1].content
 
 
 def test_database_query_tool_is_read_only_and_does_not_create_files(
@@ -870,7 +850,7 @@ def test_failed_compaction_keeps_evidence_and_dispatches_no_further_tools(
     monkeypatch.setitem(agent.tool_func_map, "set_route", write)
     result = {
         "timeout": APITimeoutError(
-            request=httpx.Request("POST", "https://model.invalid")
+            request=httpx2.Request("POST", "https://model.invalid")
         ),
         "tool": [tool_call("set_route", {"profession": "先锋", "supports_json": "[]"})],
         "oversized": [AIMessageChunk(content="x" * 9000)],
@@ -1334,15 +1314,17 @@ def test_requirement_capacity_rejects_instead_of_dropping_prior_restrictions(run
     [
         (TimeoutError("timeout"), "model_timeout"),
         (
-            APITimeoutError(request=httpx.Request("POST", "https://model.invalid")),
+            APITimeoutError(request=httpx2.Request("POST", "https://model.invalid")),
             "model_timeout",
         ),
         (httpx.ReadTimeout("read timed out"), "model_timeout"),
+        (httpx2.ReadTimeout("read timed out"), "model_timeout"),
         (
-            APIConnectionError(request=httpx.Request("POST", "https://model.invalid")),
+            APIConnectionError(request=httpx2.Request("POST", "https://model.invalid")),
             "model_connection",
         ),
         (httpx.ConnectError("cannot connect"), "model_connection"),
+        (httpx2.ConnectError("cannot connect"), "model_connection"),
         (ValueError("bad response"), "model_error"),
     ],
 )
@@ -1740,17 +1722,13 @@ def test_legacy_manual_long_read_chain_completes_without_allowing_writes(
     assert "此操作需要在支持操作确认的会话中核对具体内容后确认" in str(model.inputs[-1])
 
 
-def test_legacy_chat_entry_completes_long_chain_without_graph_or_writes(
-    runtime, monkeypatch
-):
+def test_legacy_chat_entry_completes_long_chain_without_writes(runtime, monkeypatch):
     _, agent, _, _, _ = runtime
     trial_count = 30
     read = Mock(return_value="已读取")
     write = Mock(side_effect=AssertionError("unexpected legacy write"))
-    graph = Mock(side_effect=AssertionError("unexpected graph dispatch"))
     monkeypatch.setitem(agent.tool_func_map, "list_plans", read)
     monkeypatch.setitem(agent.tool_func_map, "set_route", write)
-    monkeypatch.setattr(agent, "build_workflow", graph)
     model = Model(
         *[
             [tool_call("list_plans", identifier=f"read-{index + 1}")]
@@ -1764,7 +1742,6 @@ def test_legacy_chat_entry_completes_long_chain_without_graph_or_writes(
     assert replies[-1] == "全部只读查询完成，写入未执行"
     assert read.call_count == trial_count
     assert len(model.inputs) == trial_count + 2
-    graph.assert_not_called()
     write.assert_not_called()
     assert "此操作需要在支持操作确认的会话中核对具体内容后确认" in str(model.inputs[-1])
 

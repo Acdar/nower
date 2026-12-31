@@ -121,6 +121,7 @@ from arknights_mower.utils.character_recognize import (
     estimate_agent_mood,
     idle_card_confirmed,
 )
+from arknights_mower.utils.config.conf import has_maa_award_tasks
 from arknights_mower.utils.crash_recovery import is_memory_error
 from arknights_mower.utils.csleep import MowerExit, csleep
 from arknights_mower.utils.datetime import (
@@ -175,6 +176,7 @@ from arknights_mower.utils.dorm_recovery import (
     remember_roommate_target,
 )
 from arknights_mower.utils.email import maa_template, send_message, task_template
+from arknights_mower.utils.emergency_recovery import recovery_target_reached
 from arknights_mower.utils.graph import SceneGraphSolver
 from arknights_mower.utils.image import cropimg, loadres, thres2
 from arknights_mower.utils.log import log_parent_context, logger
@@ -184,6 +186,14 @@ from arknights_mower.utils.long_task_windows import (
     long_task_schedule,
     long_task_window,
 )
+from arknights_mower.utils.maa_award import (
+    AWARD_CHECKS,
+    DAILY_REWARDS,
+    MONTHLY_EXCHANGES,
+    TICKET_MILESTONES,
+    maa_check_done,
+)
+from arknights_mower.utils.maa_backup import MaaCallError
 from arknights_mower.utils.maa_callback import (
     REPORT_REQUEST,
     MaaCallbackLog,
@@ -295,6 +305,8 @@ from arknights_mower.utils.selection_order import (
     read_room_occupancy,
     room_occupancy,
     room_shows_two_slots,
+    selection_slot,
+    stationary_selection_confirm,
 )
 from arknights_mower.utils.simulator import restart_simulator
 from arknights_mower.utils.skland_log import redact_signing_text
@@ -1004,6 +1016,18 @@ class RunOrderConfirmationUnresolved(RecognizeError):
         self.room = room
 
 
+# 失败原因随任务持久化，导航入口和旧存档的恢复判定使用相同文案。
+ORDER_PAGE_ENTRY_FAILURE = "未成功进入订单或制造详情界面"
+ORDER_ROOM_EXIT_FAILURE = "读单后未确认退出原贸易站，保留订单刷新任务"
+ORDER_MAP_RETURN_FAILURE = "读单后未确认返回基建地图，保留订单刷新任务"
+ORDER_RETURN_NETWORK_TIMEOUT = "读单后返回基建时联网等待超时"
+ORDER_BACK_FAILURE = "读单后返回键未生效，保留订单刷新任务"
+SELECTION_ENTRY_FAILURE = "未成功进入干员选择界面"
+ORDER_SELECTION_NETWORK_LOOP = "跑单选人页反复联网，返回房间重试"
+ORDER_SELECTION_NETWORK_TIMEOUT = "跑单选人页联网等待超时，返回房间重试"
+ORDER_SELECTION_UNKNOWN = "跑单选人页场景仍未知，返回房间重试"
+ORDER_SELECTION_BUTTON_LOST = "跑单选人页确认按钮已消失，返回房间重试"
+
 ORDER_RETURN_LOGIN_SCENES = (
     Scene.LOGIN_START,
     Scene.LOGIN_MAIN,
@@ -1161,6 +1185,7 @@ class GroupShiftBlocked(ProductSwitchDeferred):
         predecessors=(),
         recovery_names=(),
         recovery_reason="离岗成员的恢复床位",
+        log_reason=None,
     ):
         self.groups = set(groups)
         self.predecessors = tuple(predecessors)
@@ -1174,7 +1199,9 @@ class GroupShiftBlocked(ProductSwitchDeferred):
             if groups
             else "替班可用"
         )
-        super().__init__(f"绑组依赖未解除，挂起换班，等待{waiting}")
+        super().__init__(
+            f"绑组依赖未解除，挂起换班，等待{waiting}", log_reason=log_reason
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1783,8 +1810,51 @@ class BaseSchedulerSolver(
             task, str(error), (), dependency=True, log_group="credit-shop"
         )
 
+    @staticmethod
+    def _order_navigation_failure_stage(task, failure):
+        """只识别单个贸易站的读单导航和选人入口失败，兼容已保存的失败原因。"""
+        rooms = failure.get("rooms", ())
+        if len(rooms) != 1 or failure.get("dependency"):
+            return
+        room = rooms[0]
+        reason = failure.get("reason")
+        if task.type == TaskTypes.REFRESH_TIME:
+            if (
+                task.meta_data == room
+                and not run_order_waits_for_staffing(task)
+                and reason
+                in (
+                    ORDER_PAGE_ENTRY_FAILURE,
+                    ORDER_ROOM_EXIT_FAILURE,
+                    ORDER_MAP_RETURN_FAILURE,
+                    ORDER_RETURN_NETWORK_TIMEOUT,
+                    ORDER_BACK_FAILURE,
+                )
+            ):
+                return "refresh"
+            return
+        if (
+            task.type != TaskTypes.RUN_ORDER
+            or room not in task.plan
+            or getattr(task, "run_order_confirmation_pending", None)
+            or getattr(task, "emergency_original_roster", None)
+            or reason
+            not in (
+                SELECTION_ENTRY_FAILURE,
+                ORDER_SELECTION_NETWORK_LOOP,
+                ORDER_SELECTION_NETWORK_TIMEOUT,
+                ORDER_SELECTION_UNKNOWN,
+                ORDER_SELECTION_BUTTON_LOST,
+            )
+        ):
+            return
+        if getattr(task, "run_order_restore_pending", False):
+            return "restore" if not task.meta_data else None
+        if task.meta_data == room:
+            return "insert"
+
     def _observe_failed_arrangement_confirmation(self):
-        """确认失败后只补一次完整实读，任务阶段仍由原执行流程处理。"""
+        """确认或跑单导航失败后只补一次完整实读，任务阶段仍由原执行流程处理。"""
 
         def failures_for(task):
             active = getattr(task, "execution_failure", None)
@@ -1793,7 +1863,7 @@ class BaseSchedulerSolver(
             return getattr(task, "arrangement_failures", {}).values()
 
         pending = [
-            (task, failure, training_slot)
+            (task, failure, training_slot, None)
             for task in self.tasks
             if (
                 task.type in ORDINARY_ARRANGEMENT_TYPES
@@ -1813,15 +1883,31 @@ class BaseSchedulerSolver(
                 or failure.get("reason", "").startswith("干员确认")
             )
         ]
-        if not pending or self.scene() != Scene.INFRA_MAIN:
+        for task in self.tasks:
+            if task.type not in (TaskTypes.RUN_ORDER, TaskTypes.REFRESH_TIME):
+                continue
+            failure = getattr(task, "execution_failure", None)
+            if failure and (
+                stage := self._order_navigation_failure_stage(task, failure)
+            ):
+                pending.append((task, failure, None, stage))
+        if (
+            not pending
+            or "_order_return_unresolved" in self.__dict__
+            or self.scene() != Scene.INFRA_MAIN
+        ):
             return False
-        for task, failure, training_slot in pending:
+        for task, failure, training_slot, stage in pending:
             recovery = getattr(task, "confirmation_recovery_rooms", {})
+            navigation = getattr(task, "order_navigation_observations", {})
             for room in failure.get("rooms", ()):
-                if room not in task.plan or recovery.get(room) == "consumed":
+                if stage:
+                    if navigation.get(room) == stage or room not in self.op_data.plan:
+                        continue
+                elif room not in task.plan or recovery.get(room) == "consumed":
                     continue
                 observation = SchedulerTask(
-                    task_type=task.type, task_plan={room: task.plan[room]}
+                    task_type=task.type, task_plan={room: task.plan.get(room, [])}
                 )
                 observation.arrangement_retry_room = room
                 budget = estimate_task_duration(observation, op_data=self.op_data)
@@ -1846,8 +1932,12 @@ class BaseSchedulerSolver(
                 ):
                     continue
                 # 旧存档按失败原因补齐；同一任务的同一房间不因重登重新获权。
-                recovery[room] = "consumed"
-                task.confirmation_recovery_rooms = recovery
+                if stage:
+                    navigation[room] = stage
+                    task.order_navigation_observations = navigation
+                else:
+                    recovery[room] = "consumed"
+                    task.confirmation_recovery_rooms = recovery
                 try:
                     saved = save_current_state()
                 except Exception as exc:
@@ -3032,7 +3122,7 @@ class BaseSchedulerSolver(
         ]
         if not members:
             return False
-        for task in self.tasks:
+        for task in [*self.tasks, *getattr(self, "waiting_group_shifts", ())]:
             if task.type != TaskTypes.SHIFT_OFF:
                 continue
             resting = {
@@ -5655,7 +5745,12 @@ class BaseSchedulerSolver(
                     predecessors=e.predecessors,
                     recovery_names=e.recovery_names,
                 )
-                logger.debug(str(e))
+                if e.log_reason:
+                    logger.info(
+                        "挂起原定于 %s 的换班，%s", self.task.time, e.log_reason
+                    )
+                else:
+                    logger.debug(str(e))
                 # Suspended arrangements must not occupy the dispatch queue or
                 # prevent the returning groups from receiving their tasks.
                 self.plan_metadata()
@@ -5749,6 +5844,15 @@ class BaseSchedulerSolver(
                                 else []
                             )
                             self._retain_failed_task(task, str(e), rooms)
+                        elif (
+                            task.type == TaskTypes.REFRESH_TIME
+                            and isinstance(e, RecognizeError)
+                            and str(e) == ORDER_PAGE_ENTRY_FAILURE
+                            and task.meta_data
+                            and any(queued is task for queued in self.tasks)
+                        ):
+                            # 独立刷新与换班收尾的读单使用相同的失败保留规则。
+                            self._retain_failed_task(task, str(e), [task.meta_data])
                         elif not task.plan:
                             self.error = True
                     self.skip()
@@ -6251,6 +6355,10 @@ class BaseSchedulerSolver(
                             self._startup_mood_observations[room] = (
                                 self._room_mood_signature(room)
                             )
+                        if room == "contact" and room not in (
+                            getattr(self.task, "plan", None) or {}
+                        ):
+                            self._observe_office_refresh()
                     if initial_calculation:
                         self._initial_mood_room_observations.update(
                             op.name
@@ -6416,6 +6524,33 @@ class BaseSchedulerSolver(
                 )
             )
         self._log_facility_observation(room, observation, "started", "正在读取干员心情")
+
+    def _observe_office_refresh(self, *, staffing_changed=False):
+        """驻员读取或换班结束后，从当前画面记录办公室刷新恢复信息。"""
+        try:
+            from arknights_mower.utils.recruitment_refresh import (
+                save_refresh_observation,
+            )
+            from arknights_mower.utils.recruitment_refresh_reader import (
+                read_office_refresh,
+            )
+
+            if self.detect_room() != "contact":
+                return
+            observation = read_office_refresh(self)
+            if observation is not None:
+                operators = self.op_data.get_current_room("contact", True)
+                save_refresh_observation(
+                    **observation,
+                    operators=[name for name in operators if name]
+                    if operators is not None
+                    else None,
+                    staffing_changed=staffing_changed,
+                )
+        except (MowerExit, DeviceRecoveryError):
+            raise
+        except Exception as exc:
+            logger.warning("办公室刷新记录保存失败，继续原有任务：%s", exc)
 
     def _log_facility_observation(self, room, observation, phase, detail, agents=()):
         label = observation["label"]
@@ -13442,7 +13577,8 @@ class BaseSchedulerSolver(
             if transition is None:
                 if simulation._backup_departure_waiting_names:
                     raise GroupShiftBlocked(
-                        recovery_names=simulation._backup_departure_waiting_names
+                        recovery_names=simulation._backup_departure_waiting_names,
+                        log_reason="，".join(failure_reasons),
                     )
                 raise ProductSwitchDeferred(
                     "副表换班暂缓："
@@ -14470,7 +14606,7 @@ class BaseSchedulerSolver(
             if deadline is not None
             else nullcontext()
         )
-        failure = "未成功进入订单或制造详情界面"
+        failure = ORDER_PAGE_ENTRY_FAILURE
         try:
             with observation:
                 pending = None
@@ -14858,7 +14994,7 @@ class BaseSchedulerSolver(
             if remaining <= 0:
                 break
             self.sleep(min(profile.poll_interval, remaining))
-        raise OrderReturnUnresolved("读单后未确认退出原贸易站，保留订单刷新任务")
+        raise OrderReturnUnresolved(ORDER_ROOM_EXIT_FAILURE)
 
     def _return_after_order_countdown(self, room=None):
         """读到订单倒计时后逐页返回，每次按键都以新场景确认结果。"""
@@ -14878,11 +15014,11 @@ class BaseSchedulerSolver(
             scene = self.scene()
         deadline = monotonic() + profile.transition_timeout
         waited = set()
-        failure = "读单后未确认返回基建地图，保留订单刷新任务"
+        failure = ORDER_MAP_RETURN_FAILURE
         while scene != Scene.INFRA_MAIN:
             if scene in self.waiting_scene and scene != Scene.UNKNOWN:
                 if scene in waited or not self.waiting_solver():
-                    failure = "读单后返回基建时联网等待超时"
+                    failure = ORDER_RETURN_NETWORK_TIMEOUT
                     break
                 waited.add(scene)
                 scene = self.scene()
@@ -14896,7 +15032,7 @@ class BaseSchedulerSolver(
                 if scene in (Scene.UNKNOWN, Scene.UNDEFINED):
                     break
             if attempts.get(scene, 0) >= 2:
-                failure = "读单后返回键未生效，保留订单刷新任务"
+                failure = ORDER_BACK_FAILURE
                 break
             attempts[scene] = attempts.get(scene, 0) + 1
             previous = scene
@@ -15221,7 +15357,13 @@ class BaseSchedulerSolver(
                 Scene.MATERIEL,
             ):
                 self.scene_graph_navigation(Scene.SHOP_CREDIT)
-            if not CreditShop.can_resume(self.recog, pending):
+            if not CreditShop.can_resume(
+                self.recog,
+                pending,
+                periodic_continuation=(
+                    task.credit_shop_continuation if self.task is None else None
+                ),
+            ):
                 return True
             task.__dict__.pop("execution_failure", None)
         elif getattr(task, "execution_failure", None):
@@ -17079,9 +17221,22 @@ class BaseSchedulerSolver(
 
     def _read_trade_product_card(self) -> tuple[str, bool]:
         """从订单列表右下角卡片读取订单类型及是否允许切换。"""
-        from arknights_mower.utils.product_recognition import trade_strategy_card
+        from arknights_mower.utils.product_recognition import (
+            trade_card_obscured,
+            trade_strategy_card,
+        )
 
-        strategy = trade_strategy_card(getattr(self.recog, "img", None))
+        # 订单标题出现时房间图标可能还没消失。只在两者同屏时补读一次。
+        for attempt in range(2):
+            frame = getattr(self.recog, "img", None)
+            strategy = trade_strategy_card(frame)
+            if strategy is not None or not trade_card_obscured(frame):
+                break
+            if attempt or self.find("order_label") is None:
+                raise RecognizeError("贸易站订单类型仍被房间界面遮挡")
+            self.sleep(0.2)
+            if self.find("order_label") is None or self.scene() != Scene.ORDER_LIST:
+                raise RecognizeError("补读订单类型时未确认贸易站订单列表")
         if strategy is not None:
             product_id, switchable = strategy
         else:
@@ -18179,7 +18334,7 @@ class BaseSchedulerSolver(
         )
 
     def _verified_selection_button(self, room, frame):
-        """仅在刚核对名单的同一帧上定位首次确认按钮。"""
+        """核对名单后，首次输入前再检查前台、按钮和画面时效。"""
         image, frame.image = frame.image, None
         if (
             frame.room != room
@@ -18554,8 +18709,30 @@ class BaseSchedulerSolver(
             - run_order_buffer_seconds(task, config.conf)
         )
 
+    def _run_order_selection_matches(self, target, *, periodic):
+        # 卡片显示顺序不代表进驻顺序。多人跑单按卡片上的岗位序号核对。
+        slots = {}
+        options = {"ordered": False, "slot_numbers": slots} if len(target) > 1 else {}
+        if periodic:
+            # 即使联网只出现在名单读取的某一帧，也要按中断恢复核对全部岗位。
+            options["interrupt_on_connecting"] = True
+        actual = self.wait_for_arranged_agents(target, quick_check=True, **options)
+        if actual is None:
+            return False
+        if len(target) <= 1:
+            return True
+        # 原页复核只在读到错位时重选。中断后须重新确认全部岗位。
+        return all(
+            slots.get(name, index if periodic else None) == index
+            for index, name in enumerate(target, 1)
+        )
+
     def _wait_for_run_order_selection(self, room, seconds):
-        ready_at = monotonic() + seconds
+        started = monotonic()
+        ready_at = started + seconds
+        recheck_interval = 60
+        recheck_at = started + recheck_interval
+        retry_by = None
         profile = self.performance_profile
         # 截图均值只用于安排确认前的取图，不改变确认时刻。
         capture = min(profile.transition_timeout, (config.screenshot_avg or 0) / 1000)
@@ -18570,22 +18747,57 @@ class BaseSchedulerSolver(
                 and not self.find("double_confirm/main")
                 and not self.find("arrange_confirm")
             ):
-                if deadline is not None:
-                    with self.observation_deadline(deadline):
-                        self.require_agent_selection_page()
+                now = monotonic()
+                # 长时间停在选人页时每分钟复核一次，临近确认不再主动发起复核。
+                if retry_by is not None and now >= retry_by:
+                    retry_by = None
+                    recheck_at = now + recheck_interval
+                check_by = retry_by or now + 3 * profile.transition_timeout
+                periodic = (
+                    deadline is None and now >= recheck_at and check_by < ready_at
+                )
+                if periodic or deadline is not None:
+                    with self.observation_deadline(check_by if periodic else deadline):
                         target = [name for name in self.task.plan[room] if name]
-                        if (
-                            self.wait_for_arranged_agents(target, quick_check=True)
-                            is None
-                        ):
+                        try:
+                            self.require_agent_selection_page()
+                            matches = self._run_order_selection_matches(
+                                target, periodic=periodic
+                            )
+                        except (AgentSelectionNotReady, ObservationTimeout) as error:
+                            if not periodic:
+                                raise
+                            if isinstance(error, AgentSelectionPageChanged):
+                                deadline = check_by
+                                network_scenes = {Scene.CONNECTING, Scene.LOADING}
+                                retry_by = None
+                            elif retry_by is None and monotonic() < check_by:
+                                # 原页名单暂时不稳，在本轮期限内再读一次。
+                                retry_by = check_by
+                            else:
+                                # 两次都没读稳，保留暂选名单，按原时刻等待确认。
+                                retry_by = None
+                                recheck_at = monotonic() + recheck_interval
+                            self.recog.update()
+                            continue
+                        if not matches:
                             self.choose_agent(
                                 self.task.plan[room], room, fast_mode=False
                             )
                     deadline = None
+                    retry_by = None
+                    recheck_at = monotonic() + recheck_interval
+                    if periodic and matches:
+                        # 复核耗时计入本轮等待，避免错过确认前的取图时刻。
+                        pause = min(now + 3, ready_at - capture) - monotonic()
+                        if pause > 0:
+                            self.sleep(pause)
                     continue
-                remaining = ready_at - monotonic()
+                remaining = ready_at - now
                 if remaining <= 0:
                     return
+                # 仅在选人页仍符合预期且尚未到确认时刻时，刷新同场景计时。
+                self.recog.last_scene_time = datetime.now()
                 # 核对提前结束时，等到确认时刻再取新帧，避免按旧画面点击。
                 if remaining > capture:
                     remaining -= capture
@@ -18593,7 +18805,8 @@ class BaseSchedulerSolver(
                 continue
 
             if deadline is None:
-                deadline = min(
+                # 离开选人页或实际遇到联网遮罩后，恢复时必须确认全部岗位。
+                deadline = retry_by or min(
                     ready_at
                     + min(
                         profile.transition_timeout,
@@ -18601,6 +18814,7 @@ class BaseSchedulerSolver(
                     ),
                     monotonic() + 3 * profile.transition_timeout,
                 )
+                retry_by = None
                 network_scenes = {Scene.CONNECTING, Scene.LOADING}
                 logger.info("%s 跑单确认前选人页已变化，恢复暂选名单", room)
             if scene in network_scenes:
@@ -18622,6 +18836,7 @@ class BaseSchedulerSolver(
                     self.task.plan[room], room, fast_mode=False, fresh_room_entry=True
                 )
             deadline = None
+            recheck_at = monotonic() + recheck_interval
 
     def _wait_for_run_order_network(self, scene, deadline, network_scenes):
         # 同一步导航或收单确认共用联网等待，补点和重新读屏不刷新预算。
@@ -19178,6 +19393,16 @@ class BaseSchedulerSolver(
             },
         )
 
+    def _dorm_assignment_at_limit(self, task, name):
+        if getattr(task, "emergency_dorm", False) or getattr(
+            task, "emergency_recovery_release", False
+        ):
+            state = getattr(self, "emergency_state", None) or {}
+            return self.op_data.rest_mood_complete(
+                name, recovery_target=state.get("targets", {}).get(name)
+            )
+        return self.op_data.rest_mood_complete(name)
+
     def _cancel_dorm_recovery_targets(self, plan, group_transitions, *, task=None):
         """整批合法取消先于任何容量检查，确认目标与首次改写同步。"""
         if task is None:
@@ -19202,7 +19427,7 @@ class BaseSchedulerSolver(
                     room, index, name, group_transitions=group_transitions
                 ):
                     continue
-                capped = self.op_data.rest_mood_complete(name)
+                capped = self._dorm_assignment_at_limit(task, name)
                 if resting_tier(self.op_data, name) != RestingTier.EXCLUDED and (
                     not capped or self.op_data.is_free_room_excluded(name)
                 ):
@@ -19329,7 +19554,7 @@ class BaseSchedulerSolver(
                     and op.current_room == room
                     and target is not None
                     and not self.op_data.is_free_room_excluded(name)
-                    and scheduling_mood_reaches(self.op_data, name, target)
+                    and recovery_target_reached(op, target)
                 ):
                     # 救急清退名单已核对恢复目标，补位不能把本人选回原床。
                     departing.add(name)
@@ -19644,7 +19869,7 @@ class BaseSchedulerSolver(
                 preserve_dorm_occupants
                 and room.startswith("dorm")
                 and agents[idx] in self.op_data.operators
-                and self.op_data.rest_mood_complete(agents[idx])
+                and self._dorm_assignment_at_limit(task, agents[idx])
                 and not self.op_data.is_free_room_excluded(agents[idx])
                 and self.op_data.is_dynamic_dorm_position(
                     room, idx, agents[idx], group_transitions=group_transitions
@@ -20061,6 +20286,42 @@ class BaseSchedulerSolver(
         )
         return True
 
+    def _selection_confirm(self):
+        """仅判断普通选人页是否到位及侧栏状态，点击仍需单独定位。"""
+        img = getattr(getattr(self, "recog", None), "_img", None)
+        return stationary_selection_confirm(img) or self.find("confirm_blue")
+
+    def _entry_resident_scopes(self, frame, image, residents, *, full_scan):
+        """普通换班撤人前，核对进页原帧上的全部姓名、蓝框和连续序号。"""
+        if (
+            frame is None
+            or frame.image is not image
+            or not self._selection_frame_current(frame, image)
+            or self.recog.scene != Scene.INFRA_ARRANGE_ORDER
+            or not stationary_selection_confirm(image)
+            or self.find("connecting")
+            or self.find("loading")
+        ):
+            return None
+        self.require_agent_selection_page()
+        observation = self.current_search_page(full_scan=full_scan)
+        if not observation or observation.image is not image:
+            return None
+        scopes = {}
+        numbers = set()
+        for name, scope in observation.page:
+            resident = name in residents
+            if name in scopes or agent_card_selected(image, scope) is not resident:
+                return None
+            scopes[name] = scope
+            if resident:
+                numbers.add(selection_slot(image, scope))
+        if numbers != set(range(1, len(residents) + 1)):
+            return None
+        if not self._verified_selection_button(frame.room, frame):
+            return None
+        return scopes
+
     def _prepare_named_station_filter(self) -> str | None:
         """“未进驻”可能让名单为空，须在清空暂选和读卡之前处理。"""
         frame = getattr(getattr(self, "recog", None), "_img", None)
@@ -20068,7 +20329,7 @@ class BaseSchedulerSolver(
         if current != "未进驻":
             return current
         self.require_agent_selection_page()
-        if self.find("connecting") or not self.find("confirm_blue"):
+        if self.find("connecting") or not self._selection_confirm():
             raise AgentSelectionNotReady("选人页尚未就绪，无法解除进驻筛选")
         return self.agent_station_filter("全部")
 
@@ -20106,6 +20367,23 @@ class BaseSchedulerSolver(
         )
         if getattr(task, "emergency_staffing", False):
             fast_mode = False
+        # 记录进页时的任务与设备。后续若切换筛选或排序，不能用新画面冒充进页帧。
+        resident_frame = None
+        if (
+            fresh_room_entry
+            and room.startswith("room_")
+            and fast_mode
+            and not choose_error
+            and getattr(task, "type", None) in (TaskTypes.SHIFT_ON, TaskTypes.SHIFT_OFF)
+            and not self.low_frame_rate_mode
+        ):
+            resident_frame = self._arrangement_frame(
+                room,
+                tuple(agents),
+                datetime.now()
+                - timedelta(milliseconds=self.performance_profile.screenshot_interval),
+                task,
+            )
         station_filter = None
         if any(name not in ("", "Free", "Current") for name in agents):
             station_filter = self._prepare_named_station_filter()
@@ -20248,7 +20526,7 @@ class BaseSchedulerSolver(
             self.require_agent_selection_page()
             sidebar_covers_cards = True
         elif fresh_room_entry and not is_dorm and agents and "Free" not in agents:
-            confirm = self.find("confirm_blue")
+            confirm = self._selection_confirm()
             if not confirm:
                 entry_frame = None
             sidebar_covers_cards = not confirm or confirm[0][0] <= 1650
@@ -20314,17 +20592,26 @@ class BaseSchedulerSolver(
             if differences and is_dorm and sidebar_covers_cards:
                 points = [dorm_scopes[current_room[pos]] for pos in differences]
             elif differences and fresh_room_entry and room.startswith("room"):
-                scopes = {}
                 residents = [name for name in current_room if name]
-                actual = self.wait_for_arranged_agents(
+                scopes = self._entry_resident_scopes(
+                    resident_frame,
+                    entry_frame,
                     residents,
-                    ordered=False,
                     full_scan=not sidebar_covers_cards,
-                    visible_only=True,
-                    card_scopes=scopes,
                 )
+                if scopes is None:
+                    scopes = {}
+                    actual = self.wait_for_arranged_agents(
+                        residents,
+                        ordered=False,
+                        full_scan=not sidebar_covers_cards,
+                        visible_only=True,
+                        card_scopes=scopes,
+                    )
+                    if actual is None:
+                        scopes.clear()
                 points = [scopes.get(current_room[pos]) for pos in differences]
-                if actual is None or any(
+                if any(
                     scope is None or (sidebar_covers_cards and scope[1][0] > 1790)
                     for scope in points
                 ):
@@ -20339,6 +20626,7 @@ class BaseSchedulerSolver(
                     )
                     for pos in differences
                 ]
+            resident_frame = None
             for point in points:
                 entry_frame = None
                 self.tap(point, interval=0.2 if self.low_frame_rate_mode else 0)
@@ -21932,11 +22220,14 @@ class BaseSchedulerSolver(
                 and (calculated_mood or self._product_switching_enabled())
             )
             overview = session.read(length, capture_product)
-            if overview and not retain_dorm_time and room not in ("factory", "recycle"):
-                exhaust_moods = self._overview_work_moods(
-                    room, overview, read_time_index
-                )
-                if exhaust_moods is None:
+            if overview and not retain_dorm_time and room != "factory":
+                if room != "recycle":
+                    exhaust_moods = self._overview_work_moods(
+                        room, overview, read_time_index
+                    )
+                if exhaust_moods is None or self._emergency_handoff_needs_detail(
+                    room, overview
+                ):
                     session.leave()
                     session.enter_detail(room)
                     overview = None
@@ -23825,7 +24116,7 @@ class BaseSchedulerSolver(
                     if self.find("confirm_blue") is not None:
                         break
                     if overview or attempt == 4:
-                        raise Exception("未成功进入干员选择界面")
+                        raise Exception(SELECTION_ENTRY_FAILURE)
                     # 首次点按可能被线索弹窗或过渡帧吞掉；ctap 的 10 秒去重
                     # 会使后续循环完全没有重试操作。
                     self.tap((self.recog.w * 0.82, self.recog.h * 0.2))
@@ -24038,8 +24329,10 @@ class BaseSchedulerSolver(
                     raise RecognizeError("打开选人页时出现确认弹窗，返回房间重试")
                 if (
                     not self.find("connecting")
-                    and self.find(
-                        "confirm_train" if training_slot == 1 else "confirm_blue"
+                    and (
+                        self.find("confirm_train")
+                        if training_slot == 1
+                        else self._selection_confirm()
                     )
                     and self.scene()
                     in (Scene.INFRA_ARRANGE_ORDER, Scene.RIIC_OPERATOR_SELECT)
@@ -24077,10 +24370,10 @@ class BaseSchedulerSolver(
         while scene in unready:
             if scene == Scene.CONNECTING:
                 if network_waited:
-                    raise AgentSelectionNotReady("跑单选人页反复联网，返回房间重试")
+                    raise AgentSelectionNotReady(ORDER_SELECTION_NETWORK_LOOP)
                 network_waited = True
                 if not self.waiting_solver(restart_on_timeout=False):
-                    raise AgentSelectionNotReady("跑单选人页联网等待超时，返回房间重试")
+                    raise AgentSelectionNotReady(ORDER_SELECTION_NETWORK_TIMEOUT)
             else:
                 if deadline is None:
                     profile = self.performance_profile
@@ -24088,12 +24381,12 @@ class BaseSchedulerSolver(
                     poll_interval = profile.poll_interval
                 remaining = deadline - monotonic()
                 if remaining <= 0:
-                    raise AgentSelectionNotReady("跑单选人页场景仍未知，返回房间重试")
+                    raise AgentSelectionNotReady(ORDER_SELECTION_UNKNOWN)
                 self.sleep(min(poll_interval, remaining))
             scene = self.scene()
 
         if self.find("confirm_blue") is None:
-            raise AgentSelectionNotReady("跑单选人页确认按钮已消失，返回房间重试")
+            raise AgentSelectionNotReady(ORDER_SELECTION_BUTTON_LOST)
 
     @staticmethod
     def _is_ordinary_facility_arrangement(task):
@@ -24448,6 +24741,7 @@ class BaseSchedulerSolver(
         check_recovery_on_retry = can_correct_recovery = False
         continued = None
         correction_observation = None
+        office_staffing_changed = False
         while not finished:
             confirmation_pending = False
             selection_attempted = False
@@ -24690,6 +24984,7 @@ class BaseSchedulerSolver(
                             room,
                             plan,
                             observed=observed,
+                            office_staffing_changed=office_staffing_changed,
                         )
                         if selection_was_attempted:
                             self.record_selection_success()
@@ -25226,14 +25521,14 @@ class BaseSchedulerSolver(
                         two_slot_room = False
                         entry_tap_limit = 4
                         final_tap_timing = None
-                        while self.find("confirm_blue") is None:
+                        while self._selection_confirm() is None:
                             if error_count >= entry_tap_limit:
                                 if final_tap_timing is not None:
                                     deadline, poll_interval = final_tap_timing
                                     if (remaining := deadline - monotonic()) > 0:
                                         self.sleep(min(poll_interval, remaining))
                                         continue
-                                raise Exception("未成功进入干员选择界面")
+                                raise Exception(SELECTION_ENTRY_FAILURE)
                             guarded_selection = self._is_ordinary_facility_arrangement(
                                 self.task
                             )
@@ -25313,6 +25608,8 @@ class BaseSchedulerSolver(
                             self._prepare_run_order_confirmation(room, plan[room])
                             if session := active_overview(self, room):
                                 session.pending_plan = None
+                            if room == "contact":
+                                office_staffing_changed = True
                             if isinstance(selection, _ArrangementFrame):
                                 clicked_at = self.tap_confirm(
                                     room, new_plan, selection_frame=selection
@@ -25403,6 +25700,7 @@ class BaseSchedulerSolver(
                     settle_entry=choose_error == 0 and not selection_attempted,
                     confirmed_without_selection=same and not selection_attempted,
                     observed=final_observation,
+                    office_staffing_changed=office_staffing_changed,
                 )
                 if selection_attempted or choose_error > 0:
                     self.record_selection_success()
@@ -25534,8 +25832,11 @@ class BaseSchedulerSolver(
         settle_entry=False,
         confirmed_without_selection=False,
         observed=None,
+        office_staffing_changed=False,
     ):
         # 收尾返回仍属本轮安排；超时交回房间恢复，实读复核后再提交完成。
+        if room == "contact":
+            self._observe_office_refresh(staffing_changed=office_staffing_changed)
         keep_workshop = room == "factory" and (
             getattr(self, "_workshop_room_handoff", False) is True
         )
@@ -26671,7 +26972,9 @@ class BaseSchedulerSolver(
         today = get_server_time().date()
         if key == "visit_friends":
             return getattr(self, "daily_visit_friend", None) == today
-        return getattr(self, "maa_daily_completed", {}).get(key) == today
+        return maa_check_done(
+            key, getattr(self, "maa_daily_completed", {}).get(key), today
+        )
 
     def _remember_maa_daily_task(self, task_id, chain, keys):
         if type(task_id) is not int or task_id <= 0 or not keys:
@@ -26694,7 +26997,18 @@ class BaseSchedulerSolver(
             if msg == 20000:
                 task["failed"] = True
             elif msg == 10002 and task["chain"] == "Award" and not task["failed"]:
-                completed = set(task["keys"])
+                completed = task["keys"].intersection(DAILY_REWARDS)
+            elif (
+                msg == 20002
+                and task["chain"] == "Award"
+                and details.get("subtask") == "ProcessTask"
+            ):
+                inner = details.get("details")
+                node = inner.get("task") if isinstance(inner, dict) else None
+                if isinstance(node, str):
+                    completed = task["keys"].intersection(
+                        TICKET_MILESTONES.get(node, ())
+                    )
             elif msg == 20002 and task["chain"] == "Mall":
                 inner = details.get("details")
                 node = inner.get("task") if isinstance(inner, dict) else None
@@ -27267,12 +27581,6 @@ class BaseSchedulerSolver(
         return cached if isinstance(cached, dict) and cached else None
 
     def initialize_maa(self, *, on_task_event=None):
-        if (
-            getattr(getattr(config.conf, "device", None), "mumu_app_index", None)
-            is not None
-        ):
-            raise RuntimeError("MAA 无法指定 MuMu 应用分身，请关闭由 MAA 执行的任务。")
-
         from arknights_mower.utils.maa_backup import (
             MaaCallError,
             VerifiedAsst,
@@ -27331,12 +27639,20 @@ class BaseSchedulerSolver(
             if not self.MAA.connect():
                 raise RuntimeError("安卓 MAA 引擎未连接")
             return
-        from arknights_mower.utils.maa_runtime import load_maa_with_navigation
+        from arknights_mower.utils.maa_bridge import CONNECTION, selected_profile
+        from arknights_mower.utils.maa_runtime import (
+            load_maa_with_navigation,
+            maa_adb_command,
+        )
 
         conf = config.conf
         path = pathlib.Path(resolve_config_path(conf.maa_path))
         self.maa_callback = MaaCallbackLog()
-        self.MAA = load_maa_with_navigation(path, callback, self.update_maa_navigation)
+        selected = selected_profile(conf, self.device)
+        options = {"bridge_device": self.device} if selected is not None else {}
+        self.MAA = load_maa_with_navigation(
+            path, callback, self.update_maa_navigation, **options
+        )
         InstanceOptionType = self.MAA.instance_options
 
         resource = read_json(path / "resource" / "version.json", {})
@@ -27356,9 +27672,12 @@ class BaseSchedulerSolver(
             extra={"log_group": "maa-runtime"},
         )
         self.stages = []
-        self.MAA.set_instance_option(
-            InstanceOptionType.touch_type, conf.maa_touch_option
+        touch_set = self.MAA.set_instance_option(
+            InstanceOptionType.touch_type,
+            "adb" if selected is not None else conf.maa_touch_option,
         )
+        if selected is not None and not touch_set:
+            raise RuntimeError("MAA 无法使用 MowerBridge 触控模式。")
         adb_path = getattr(self.device.client, "adb_bin", None) or resolve_config_path(
             conf.maa_adb_path
         )
@@ -27367,11 +27686,16 @@ class BaseSchedulerSolver(
             if option is not None:
                 self.MAA.set_instance_option(option, "0")
         guard_adb(adb_path, timeout=io_timeout(10))
-        if self.MAA.connect(
-            adb_path,
-            self.device.client.device_id,
-            conf.maa_conn_preset,
-        ):
+        connection = (
+            CONNECTION
+            if selected is not None
+            else (
+                maa_adb_command(adb_path),
+                self.device.client.device_id,
+                conf.maa_conn_preset,
+            )
+        )
+        if self.MAA.connect(*connection):
             logger.info("MAA 连接成功", extra={"log_group": "maa-runtime"})
         else:
             logger.info("MAA 连接失败", extra={"log_group": "maa-runtime"})
@@ -27387,8 +27711,10 @@ class BaseSchedulerSolver(
             from arknights_mower.utils.config_backup import backup_lock
             from arknights_mower.utils.growth_farming import active_chip_farming_target
             from arknights_mower.utils.maa_stage_inventory import (
+                SUPPLY_PRESETS,
                 load_inventory_snapshot,
                 maa_fight_drop_targets,
+                supports_auto_supply,
             )
 
             with backup_lock:
@@ -27420,16 +27746,25 @@ class BaseSchedulerSolver(
             inventory = {} if plan.limit_fallback else load_inventory_snapshot()[0]
             if not hasattr(self, "maa_inventory_tasks"):
                 self.maa_inventory_tasks = {}
+            auto_supply = any(
+                stage in SUPPLY_PRESETS for stage in plan.stages
+            ) and supports_auto_supply(self.MAA.get_version())
             for stage in plan.stages:
                 rules = plan.limit_rules(stage, saved_rules)
                 targets = maa_fight_drop_targets(stage, rules, inventory)
                 if targets["reached"]:
                     continue
-                logger.info(f"提交关卡:{stage}", extra={"log_group": "maa-integration"})
+                # 低级关可能不掉落库存目标材料。绑定上限时保留原关号。
+                fight_stage = (
+                    stage.split("-")[0]
+                    if auto_supply and stage in SUPPLY_PRESETS and not targets["bound"]
+                    else stage
+                )
+                logger.info(
+                    f"提交关卡:{fight_stage}", extra={"log_group": "maa-integration"}
+                )
                 params = {
-                    # 空值表示上一次
-                    # 'stage': '',
-                    "stage": stage,
+                    "stage": fight_stage,
                     "medicine": _MAA_UNLIMITED_MEDICINE
                     if use_all_medicine
                     else _plan.medicine,
@@ -27448,13 +27783,15 @@ class BaseSchedulerSolver(
                 if targets["bound"]:
                     params.update(drops=targets["drops"])
                 task_id = self.MAA.append_task("Fight", params)
-                remember_maa_activity(self, task_id, "Fight", "stage-plan", stage=stage)
+                remember_maa_activity(
+                    self, task_id, "Fight", "stage-plan", stage=fight_stage
+                )
                 if targets["bound"] and task_id:
                     self.maa_inventory_tasks[task_id] = (params, rules)
-                self.stages.append(stage)
+                self.stages.append(fight_stage)
                 logger.info(
                     "MAA 已接受关卡:%s | task_id=%s",
-                    stage,
+                    fight_stage,
                     task_id,
                     extra={"log_group": "maa-integration"},
                 )
@@ -27500,23 +27837,36 @@ class BaseSchedulerSolver(
                 [key for key in ("visit_friends", "credit_fight") if params[key]],
             )
         elif type == "Award":
-            daily = ("recruit", "orundum", "mining", "specialaccess", "signinevent")
             params = {
                 "award": True,
-                "mail": config.conf.maa_mail,
+                "mail": getattr(config.conf, "maa_mail", False),
                 **{
                     key: getattr(config.conf, f"maa_{key}", False)
                     and not self._maa_daily_done(key)
-                    for key in daily
+                    for key in AWARD_CHECKS
                 },
             }
-            task_id = self.MAA.append_task("Award", params)
+            try:
+                task_id = self.MAA.append_task("Award", params)
+            except MaaCallError as error:
+                if (
+                    error.operation != "append_task"
+                    or error.task_type != "Award"
+                    or not any(params[key] for key in MONTHLY_EXCHANGES)
+                ):
+                    raise
+                logger.warning(
+                    "MAA 拒绝带凭证兑换的领取奖励任务，本次仅领取常规奖励，请更新 MAA 核心和资源",
+                    extra={"log_group": "maa-integration"},
+                )
+                params = {k: v for k, v in params.items() if k not in MONTHLY_EXCHANGES}
+                task_id = self.MAA.append_task("Award", params)
             if params["award"]:
                 remember_maa_activity(self, task_id, "Award", "mission")
             self._remember_maa_daily_task(
                 task_id,
                 "Award",
-                [key for key in daily if params[key]],
+                [key for key in AWARD_CHECKS if params.get(key)],
             )
 
     def maybe_switch_expired_activity_plan(self) -> _WeeklyPlanSettings | None:
@@ -27622,16 +27972,7 @@ class BaseSchedulerSolver(
                 getattr(conf, "visit_friend_enable", False)
                 and getattr(conf, "visit_friend_mode", "maa") == "maa"
             )
-            or any(
-                [
-                    getattr(conf, "maa_mail", False),
-                    getattr(conf, "maa_recruit", False),
-                    getattr(conf, "maa_orundum", False),
-                    getattr(conf, "maa_mining", False),
-                    getattr(conf, "maa_specialaccess", False),
-                    getattr(conf, "maa_signinevent", False),
-                ]
-            )
+            or has_maa_award_tasks(conf)
         )
 
     def has_maa_tasks(self) -> bool:
@@ -28604,6 +28945,7 @@ class BaseSchedulerSolver(
         ] is None or datetime.now() > self.last_execution["recruit"] + timedelta(
             hours=config.conf.recruit_gap
         ):
+            logger.info("开始定时公开招募", extra={"log_group": "recruitment"})
             RecruitSolver(self.device, self.recog).run()
 
             self.last_execution["recruit"] = datetime.now()

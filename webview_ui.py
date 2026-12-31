@@ -7,6 +7,21 @@ import sys
 from pathlib import Path
 from urllib.parse import quote
 
+if __name__ == "__main__" and sys.argv[1:] == ["--check-recognition-models"]:
+    # Exercise both NumPy pickle formats before opening a window or a device.
+    try:
+        from arknights_mower.models import navigation
+        from arknights_mower.utils.matcher import SVC_MODEL
+        from arknights_mower.utils.vision_np import linear_svc_predict
+
+        linear_svc_predict((1.0,) * 4, SVC_MODEL["w"], SVC_MODEL["b"])
+        if not navigation:
+            sys.exit("Empty navigation model")
+    except Exception as exc:
+        # An uncaught exception opens a blocking dialog in windowed builds.
+        sys.exit(f"Recognition model check failed: {exc}")
+    sys.exit(0)
+
 if __name__ == "__main__" and sys.argv[1:2] == ["--repair-permissions"]:
     from arknights_mower.utils.windows_permissions import main as repair_permissions
 
@@ -17,6 +32,11 @@ if __name__ == "__main__" and sys.argv[1:2] == ["--shared-ocr-service"]:
 
     shared_ocr_main()
     sys.exit()
+
+if __name__ == "__main__" and sys.argv[1:2] == ["--maa-bridge"]:
+    from arknights_mower.utils.maa_bridge_client import main as maa_bridge_main
+
+    sys.exit(maa_bridge_main(sys.argv[2:]))
 
 if __name__ == "__main__" and sys.argv[1:2] == ["--maa-runtime-worker"]:
     from arknights_mower.utils.maa_process import worker_main
@@ -615,11 +635,16 @@ def webview_window(
                 result = window.create_file_dialog(
                     dialog_type=webview.FileDialog.OPEN,
                 )
-            elif msg == "folder":
+            elif msg in ("folder", "simulator_folder"):
                 from arknights_mower.utils.folder_dialog import choose_directory
 
                 try:
-                    result = choose_directory(window)
+                    if msg == "simulator_folder":
+                        result = choose_directory(
+                            window, title="选择模拟器安装目录", simulator=True
+                        )
+                    else:
+                        result = choose_directory(window)
                 except Exception:
                     from arknights_mower.utils.log import logger
 
@@ -956,7 +981,7 @@ def start_http_server(app, host, port):
         if worker.is_alive():
             raise TimeoutError("HTTP 服务线程未在退出预算内结束")
 
-    shutdown.own("HTTP server", close, Phase.SERVER)
+    shutdown.own(f"HTTP server {host}:{port}", close, Phase.SERVER)
 
 
 def _run_desktop():
@@ -985,6 +1010,7 @@ def _run_desktop():
     path.global_space = space
     instance_name = sys.argv[2] if len(sys.argv) >= 3 else ""
     from arknights_mower.utils.log import (
+        CHILD_LOG_CAPACITY,
         close_logging,
         close_mp_logging,
         close_screenshot_store,
@@ -1018,7 +1044,7 @@ def _run_desktop():
         check_generation,
         current_generation,
     )
-    from arknights_mower.utils.network import is_port_in_use
+    from arknights_mower.utils.network import desktop_listen_hosts, is_port_in_use
 
     with backup_lock:
         conf = config.conf
@@ -1069,7 +1095,7 @@ def _run_desktop():
 
             mp_log_queue = log_channel()
         else:
-            mp_log_queue = mp.Queue()
+            mp_log_queue = mp.Queue(maxsize=CHILD_LOG_CAPACITY)
         own_channel(mp_log_queue)
         start_mp_listener(mp_log_queue)
         shutdown.own("child log listener", close_mp_logging, Phase.LOG_RELAY)
@@ -1077,7 +1103,12 @@ def _run_desktop():
 
     token = conf.webview.token
     runtime_token = token or secrets.token_urlsafe(32)
-    host = "0.0.0.0" if token else "127.0.0.1"
+    try:
+        hosts = desktop_listen_hosts(path.get_path("@app/config"), token)
+    except ValueError as error:
+        logger.warning("%s 本次仅允许本机直连。", error)
+        hosts = ("127.0.0.1",)
+    host = hosts[-1]
     restart_port = os.environ.get("MOWER_RESTART_PORT", "")
     port = desktop_port(
         conf.webview, managed, restart_port, os.environ.pop("MOWER_MANAGER_PORT", None)
@@ -1088,7 +1119,6 @@ def _run_desktop():
 
     registration.record.update(
         port=port,
-        listen_host=host,
         token_hash=sha256(runtime_token.encode()).hexdigest(),
         updates_enabled=config.updates_enabled,
     )
@@ -1151,7 +1181,20 @@ def _run_desktop():
         )
         if explicitly_stopped or restored:
             resume = False
-    start_http_server(server.app, host, port)
+    start_http_server(server.app, hosts[0], port)
+    if len(hosts) == 2:
+        try:
+            start_http_server(server.app, host, port)
+        except (OSError, SystemExit):
+            # Werkzeug exits on bind errors. A disconnected adapter must not
+            # trigger repeated supervisor restarts of a working local instance.
+            logger.warning(
+                "无法监听 %s:%s，本次仅允许本机直连。请检查网卡地址和端口后重启实例。",
+                host,
+                port,
+            )
+            host = hosts[0]
+    registration.record["listen_host"] = host
     instance_path = path.get_path("@app", space=path.global_space).resolve()
     identity = sha256(
         (

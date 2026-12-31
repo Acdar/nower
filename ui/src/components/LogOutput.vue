@@ -40,6 +40,7 @@ const fitForecastRoomsDirective = {
 </script>
 
 <script setup>
+import { tipProps } from '@/utils/hoverTips'
 import {
   computed,
   nextTick,
@@ -1010,8 +1011,9 @@ function lineClasses(row) {
               <span
                 v-if="block.parent.headingStamp"
                 class="log-stamp"
-                :title="stampTitle(block.parent.headingStamp)"
-                >{{ block.parent.headingStamp.time }}</span><span
+                v-bind="tipProps(stampTitle(block.parent.headingStamp))"
+                >{{ block.parent.headingStamp.time }}</span
+              ><span
                 class="log-rescue-summary log-lifecycle-text"
                 :class="{ 'log-lifecycle-active': block.parent.rescue.inProgress && running }"
                 :data-rescue-phase="block.parent.rescue.phase"
@@ -1022,7 +1024,7 @@ function lineClasses(row) {
                 class="log-detail-toggle"
                 :aria-expanded="detailsExpanded(block.parent.detailKey)"
                 :aria-label="detailsExpanded(block.parent.detailKey) ? '收起详情' : '展开详情'"
-                :title="detailsExpanded(block.parent.detailKey) ? '收起详情' : '展开详情'"
+                :data-tip="detailsExpanded(block.parent.detailKey) ? '收起详情' : '展开详情'"
                 @click="toggleDetails(block.parent.detailKey)"
               >
                 <DetailChevron aria-hidden="true" />
@@ -1048,8 +1050,8 @@ function lineClasses(row) {
                   :data-log-static-parent="item.staticParentKey"
                   :data-log-source-index="item.sourceIndex"
                 >
-                  <span class="log-forecast__room-label">{{ item.rescueRoom.label }}</span><span
-                    class="log-forecast__agents"
+                  <span class="log-forecast__room-label">{{ item.rescueRoom.label }}</span
+                  ><span class="log-forecast__agents"
                     ><log-operator
                       v-for="(name, index) in item.rescueRoom.agents"
                       :key="index"
@@ -1087,7 +1089,7 @@ function lineClasses(row) {
                     <span
                       v-if="item.headingStamp"
                       class="log-stamp"
-                      :title="stampTitle(item.headingStamp)"
+                      v-bind="tipProps(stampTitle(item.headingStamp))"
                       ><span class="log-stamp__time">{{ item.headingStamp.time }}</span></span
                     >
                     <span
@@ -1229,7 +1231,7 @@ function lineClasses(row) {
                       class="log-detail-toggle"
                       :aria-expanded="detailsExpanded(item.detailKey)"
                       :aria-label="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
-                      :title="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
+                      :data-tip="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
                       @click="toggleDetails(item.detailKey)"
                     >
                       <DetailChevron aria-hidden="true" />
@@ -1251,7 +1253,7 @@ function lineClasses(row) {
                   <span
                     v-if="item.headingStamp"
                     class="log-stamp"
-                    :title="stampTitle(item.headingStamp)"
+                    v-bind="tipProps(stampTitle(item.headingStamp))"
                     ><span class="log-stamp__time">{{ item.headingStamp.time }}</span></span
                   ><span
                     class="log-recruit-slot__lead log-lifecycle-text"
@@ -1283,7 +1285,7 @@ function lineClasses(row) {
                         class="log-detail-toggle"
                         :aria-expanded="detailsExpanded(item.detailKey)"
                         :aria-label="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
-                        :title="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
+                        :data-tip="detailsExpanded(item.detailKey) ? '收起详情' : '展开详情'"
                         @click="toggleDetails(item.detailKey)"
                       >
                         <DetailChevron aria-hidden="true" />
@@ -1313,7 +1315,7 @@ function lineClasses(row) {
                   <span
                     v-if="item.resetRows[0].row.stamp"
                     class="log-stamp"
-                    :title="stampTitle(item.resetRows[0].row.stamp)"
+                    v-bind="tipProps(stampTitle(item.resetRows[0].row.stamp))"
                     >{{ item.resetRows[0].row.stamp.time }}</span
                   >
                   <span>重设 </span
@@ -1325,7 +1327,7 @@ function lineClasses(row) {
                       :data-log-anchor="record.key"
                       :data-log-source="record.row.text"
                       :data-log-level="record.row.level"
-                      :title="record.row.stamp ? stampTitle(record.row.stamp) : undefined"
+                      v-bind="tipProps(record.row.stamp ? stampTitle(record.row.stamp) : undefined)"
                       ><log-operator
                         class="log-token log-token--operator"
                         :name="record.resetName"
@@ -1356,7 +1358,7 @@ function lineClasses(row) {
                   :data-log-copy-line="!item.mirror ? true : undefined"
                 >
                   <template v-if="item.parts">
-                    <span class="log-stamp" :title="stampTitle(item.row.stamp)"
+                    <span class="log-stamp" v-bind="tipProps(stampTitle(item.row.stamp))"
                       ><span class="log-hidden">{{ item.parts.head }}</span
                       ><span class="log-stamp__time">{{ item.parts.time }}</span
                       ><span class="log-hidden">{{ item.parts.tail }}</span></span
@@ -1387,7 +1389,7 @@ function lineClasses(row) {
                   >
                     <span
                       class="log-forecast__header"
-                      :title="forecastWaitTitle(item.row.forecast)"
+                      v-bind="tipProps(forecastWaitTitle(item.row.forecast))"
                     >
                       <template v-for="(token, index) in item.forecastTokens" :key="index">
                         <log-operator
@@ -1446,7 +1448,7 @@ function lineClasses(row) {
                       class="log-detail-toggle"
                       :aria-expanded="detailsExpanded(item.key)"
                       :aria-label="detailsExpanded(item.key) ? '收起详情' : '展开详情'"
-                      :title="detailsExpanded(item.key) ? '收起详情' : '展开详情'"
+                      :data-tip="detailsExpanded(item.key) ? '收起详情' : '展开详情'"
                       @click="toggleDetails(item.key, true)"
                     >
                       <DetailChevron aria-hidden="true" />
@@ -1493,7 +1495,7 @@ function lineClasses(row) {
                             class="log-forecast__room-label"
                             :data-room-id="room.id"
                             :data-source-text="room.label"
-                            :title="room.id"
+                            v-bind="tipProps(room.id)"
                             >{{ room.label }}</span
                           >
                           <span class="log-forecast__agents">
@@ -1524,7 +1526,7 @@ function lineClasses(row) {
                             class="log-forecast__room-label"
                             :data-room-id="room.id"
                             :data-source-text="room.label"
-                            :title="room.id"
+                            v-bind="tipProps(room.id)"
                             >{{ room.label }}</span
                           ></template
                         >
@@ -1579,7 +1581,7 @@ function lineClasses(row) {
                           ><span
                             class="log-recruit-combinations__group"
                             :data-recruit-rarity="choice.rarity"
-                            :title="`${choice.rarity}星标签组合`"
+                            v-bind="tipProps(`${choice.rarity}星标签组合`)"
                             >{{ choice.tags.join('＋') }}</span
                           ></template
                         ></span
@@ -1588,7 +1590,7 @@ function lineClasses(row) {
                         v-else-if="token.type === 'recruit-tags'"
                         class="log-token log-recruit-tags"
                         :data-recruit-rarity="token.rarity ?? undefined"
-                        :title="token.rarity ? `${token.rarity}星标签组合` : undefined"
+                        v-bind="tipProps(token.rarity ? `${token.rarity}星标签组合` : undefined)"
                         ><template v-for="(tag, tagIndex) in token.tags" :key="tag"
                           ><template v-if="tagIndex">、</template
                           ><span class="log-recruit-tags__name">{{ tag }}</span></template
@@ -1608,7 +1610,9 @@ function lineClasses(row) {
                         "
                         :data-recruit-rarity="token.rarity ?? undefined"
                         :data-source-text="token.type === 'room' ? token.text : undefined"
-                        :title="token.type === 'room' ? (token.roomId ?? token.text) : undefined"
+                        v-bind="
+                          tipProps(token.type === 'room' ? (token.roomId ?? token.text) : undefined)
+                        "
                         >{{
                           token.type === 'room'
                             ? (token.roomLabel ??
@@ -1625,7 +1629,7 @@ function lineClasses(row) {
                   <span
                     v-else-if="item.waitMs !== null"
                     class="log-wait-duration"
-                    title="场景等待时长"
+                    v-bind="tipProps('场景等待时长')"
                     >等待 {{ formatWaitDuration(item.waitMs) }}</span
                   >
                   <slot
@@ -1657,7 +1661,7 @@ function lineClasses(row) {
                   <span
                     v-if="item.lifecycleDetail.parts"
                     class="log-stamp"
-                    :title="stampTitle(item.lifecycleDetail.row.stamp)"
+                    v-bind="tipProps(stampTitle(item.lifecycleDetail.row.stamp))"
                     >{{ item.lifecycleDetail.parts.time }}</span
                   >
                   <template v-for="(token, index) in item.lifecycleDetail.tokens" :key="index">

@@ -93,7 +93,8 @@ const startupWait = computed({
 async function browsePath(key) {
   if (state.value.locked) return
   try {
-    const selected = key === 'installation_path' ? await folder_dialog() : await file_dialog()
+    const selected =
+      key === 'installation_path' ? await folder_dialog('simulator') : await file_dialog()
     if (selected) {
       edit(key, selected)
     }
@@ -740,8 +741,8 @@ onUnmounted(() => {
             />
           </SettingsRow>
           <SettingsNote v-if="draft.mumu_app_index != null">
-            指定应用后，Mower 按编号启动和退出游戏，空闲时不会返回桌面或关闭模拟器。请关闭 MAA
-            任务。更换截图或触控方式前，请先关闭指定分身并测试连接。
+            指定应用后，Mower 按编号启动和退出游戏，空闲时不会返回桌面或关闭模拟器。MAA
+            自动连接所选应用，不支持输入文字或返回桌面。更换截图或触控方式前，请先关闭指定分身并测试连接。
             <br />预检只检查游戏安装、后台保活和实例画面。主应用和分身均在运行时检查独立显示屏。
           </SettingsNote>
         </template>

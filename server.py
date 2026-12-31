@@ -56,6 +56,7 @@ from arknights_mower.utils.diagnostics import (
 from arknights_mower.utils.lifecycle import shutdown
 from arknights_mower.utils.log import logger
 from arknights_mower.utils.log_stream import LogStream
+from arknights_mower.utils.maa_award import AWARD_CHECKS, maa_check_done
 from arknights_mower.utils.maa_check import (
     MAA_CHECK_TIMEOUT,
     maa_check_command,
@@ -87,6 +88,7 @@ from arknights_mower.views.instances import instances_bp, reject_instance_manage
 from arknights_mower.views.mastery import mastery_bp
 from arknights_mower.views.network import network_bp
 from arknights_mower.views.process_control import process_control_bp
+from arknights_mower.views.recruitment import recruitment_bp
 from arknights_mower.views.relay import relay_bp
 from arknights_mower.views.skland import skland_bp
 from arknights_mower.views.software_update import software_update_bp
@@ -96,6 +98,7 @@ from arknights_mower.views.ui_state import ui_state_bp
 mimetypes.add_type("text/html", ".html")
 mimetypes.add_type("text/css", ".css")
 mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("image/webp", ".webp")
 
 app = Flask(__name__, static_folder="ui/dist", static_url_path="")
@@ -615,11 +618,16 @@ maa_maintenance_lock = RLock()
 resource_update = ResourceUpdateJob()
 
 
-def _run_maa_connectivity_check(command, result):
+def _run_maa_connectivity_check(command, result, preview_command=None):
     try:
         output = run_command(
             command,
             timeout=MAA_CHECK_TIMEOUT,
+            **(
+                {"env": {**os.environ, "MOWER_MAA_PREVIEW_COMMAND": preview_command}}
+                if preview_command
+                else {}
+            ),
             capture_output=True,
             text=True,
             errors="replace",
@@ -631,8 +639,12 @@ def _run_maa_connectivity_check(command, result):
     except subprocess.TimeoutExpired:
         verdict = maa_check_timeout_result(MAA_CHECK_TIMEOUT)
     except Exception as exc:
-        logger.exception("MAA 连通性测试失败")
+        logger.debug("MAA 连通性测试进程异常", exc_info=True)
         verdict = {"status": "error", "message": f"MAA 连通性测试失败：{exc}"}
+    report = logger.info if verdict["status"] == "success" else logger.error
+    report(
+        "MAA 连接测试结果：%s", verdict["message"], extra={"log_group": "maa-runtime"}
+    )
     result.set_result(verdict)
 
 
@@ -1158,6 +1170,25 @@ def authorize_instance_updates():
         }, 403
 
 
+def _is_android_host_stop():
+    # NativeRuntimeClient stops the current task before enabling manual input.
+    if request.path != "/stop" or request.method != "GET":
+        return False
+    excluded = {"origin", "referer", "x-requested-with", "forwarded", "x-real-ip"}
+    return (
+        os.environ.get("MOWER_ANDROID") == "1"
+        and bool(getattr(app, "token", ""))
+        and not request.environ.get("mower.relay")
+        and request.remote_addr == "127.0.0.1"
+        and request.host == f"127.0.0.1:{config.conf.webview.port}"
+        and not request.query_string
+        and not any(
+            key in excluded or key.startswith(("sec-fetch-", "x-forwarded-"))
+            for key in map(str.lower, request.headers.keys())
+        )
+    )
+
+
 @app.before_request
 def serialize_configuration_requests():
     if request.path == "/instances" or request.path.startswith("/instances/"):
@@ -1226,10 +1257,17 @@ def serialize_configuration_requests():
         from arknights_mower.utils.config_profiles import (
             ProfileConflict,
             check_generation,
+            current_generation,
         )
 
+        generation = request.headers.get("X-Mower-Config-Generation")
+        android_host_stop = _is_android_host_stop()
         try:
-            check_generation(request.headers.get("X-Mower-Config-Generation"))
+            if generation is None and android_host_stop:
+                # The host has no page generation. A damaged registry still blocks it.
+                current_generation()
+            else:
+                check_generation(generation)
         except ProfileConflict as exc:
             return {
                 "ok": False,
@@ -1243,6 +1281,11 @@ def serialize_configuration_requests():
                 "error": "configuration_unavailable",
                 "message": "无法读取已保存配置，请检查配置目录后刷新页面",
             }, 503
+        if android_host_stop and app.extensions.get("android_task_startup"):
+            # The APK's next hook signals stop before the route can request handoff.
+            with scheduled_start_lock:
+                if not shutdown.closing:
+                    _signal_mower_stop(keep_game=True)
     if request.path == "/conf" or (
         request.path.startswith("/device/")
         and request.path != "/device/performance-test"
@@ -1337,7 +1380,7 @@ def cache_hashed_static(response):
         and response.mimetype != "text/html"
         and re.fullmatch(
             r"/assets/[^/]+-[A-Za-z0-9_-]{8}\."
-            r"(?:js|css|svg|webp|png|jpe?g|gif|avif|ico|woff2?|ttf|otf)",
+            r"(?:js|css|wasm|svg|webp|png|jpe?g|gif|avif|ico|woff2?|ttf|otf)",
             request.path,
         )
     ):
@@ -1349,13 +1392,13 @@ def cache_hashed_static(response):
 
 @app.after_request
 def gzip_static(response):
-    # ui/dist 里的文本类静态资源由 Flask 静态路由直接服务，
+    # ui/dist 里的静态资源由 Flask 静态路由直接服务，
     # 通过 after_request 统一对支持 gzip 的客户端返回预压缩 .gz 文件。
     path = request.path.lstrip("/")
     # 根入口 / 对应 index.html，同样预压缩
     if not path:
         path = "index.html"
-    if not path.endswith((".js", ".css", ".html", ".json", ".svg", ".map")):
+    if not path.endswith((".js", ".css", ".html", ".json", ".svg", ".map", ".wasm")):
         return response
     static_path = safe_join(app.static_folder, path)
     if (
@@ -1633,9 +1676,11 @@ def device_preflight(provider=None):
                     confirmed_instance=payload["confirmed_instance"],
                     confirmed_package=confirmed,
                 ).to_dict()
-            return device_control.preflight(
+            result = device_control.preflight(
                 configuration, confirmed_package=confirmed
-            ).to_dict()
+            )
+            managed_device.log_connection_test(result)
+            return result.to_dict()
     except mumu_windows.ElevationError as exc:
         return {"message": str(exc)}, 409
     except MowerExit:
@@ -2256,6 +2301,16 @@ def depot_history():
     return {"snapshots": depot.读取仓库历史(depot.历史条数(request.args.get("limit")))}
 
 
+@app.route("/stage/orundum-efficiency")
+@require_token
+def stage_orundum_efficiency():
+    """单独读取当前活动的每理智合成玉产量，外部请求不阻塞本地选关。"""
+    from arknights_mower.utils.config.weekly_plan_loader import WeeklyPlanManager
+    from arknights_mower.utils.orundum_efficiency import current_efficiencies
+
+    return current_efficiencies(WeeklyPlanManager._current_server_timestamp())
+
+
 @app.route("/stage/latest-activity")
 @require_token
 def stage_latest_activity():
@@ -2800,14 +2855,7 @@ _DAILY_STATUS_RECORDS = (
     ("report", "daily_report", None),
     ("visit_friend", "daily_visit_friend", "daily_visit_friend_attempt"),
 )
-_MAA_DAILY_STATUS_KEYS = (
-    "credit_fight",
-    "recruit",
-    "orundum",
-    "mining",
-    "specialaccess",
-    "signinevent",
-)
+_MAA_DAILY_STATUS_KEYS = ("credit_fight", *AWARD_CHECKS)
 daily_status_lock = RLock()
 daily_status_cache = {"snapshot": None, "values": None}
 
@@ -2848,8 +2896,9 @@ def _daily_status_records(values, game_day):
             records[name] = "pending"
     completed = values["maa_daily_completed"]
     for key in _MAA_DAILY_STATUS_KEYS:
-        # MAA 记录只在等于当天游戏日时跳过。
-        records[f"maa_{key}"] = "done" if completed.get(key) == game_day else "pending"
+        records[f"maa_{key}"] = (
+            "done" if maa_check_done(key, completed.get(key), game_day) else "pending"
+        )
     return records
 
 
@@ -2960,21 +3009,66 @@ def _valid_preparation_serial(serial):
     )
 
 
-def _run_mower_worker(saved_state, preparation_serial=None):
-    """Recover failed workers through the existing saved-task boundary."""
+def _run_with_snapshot_recovery(saved_state, start_type, preparation_serial):
+    """用同一工作线程接续已受理的启动。None 表示读取失败，空字典表示首次启动。"""
     from arknights_mower.__main__ import main
+    from arknights_mower.utils import crash_recovery
+    from arknights_mower.utils.csleep import MowerExit
+    from arknights_mower.utils.email import send_message
+
+    attempts = 0
+    while True:
+        if saved_state is not None:
+            try:
+                if preparation_serial is None:
+                    return main(saved_state)
+                return main(saved_state, preparation_serial=preparation_serial)
+            except crash_recovery.SnapshotRestoreError:
+                # main 已释放设备会话，一次性准备授权不能跨会话重用。
+                preparation_serial = None
+                saved_state = None
+                logger.exception("未能完整恢复运行缓存，将重新读取原存档")
+
+        if config.stop_mower.is_set() or shutdown.closing or crash_recovery.cancelled():
+            raise MowerExit
+        if attempts == 0:
+            try:
+                send_message(
+                    "未能完整读取或恢复运行缓存，正在后台自动重试。"
+                    "请检查数据库占用、文件权限和备份。点击停止可取消重试。"
+                    "仅在确认放弃待办时选择「缓存清零重启」。",
+                    subject="Mower 启动等待运行缓存恢复",
+                    level="ERROR",
+                )
+            except Exception:
+                logger.exception("发送启动重试通知失败")
+        delays = crash_recovery.RETRY_DELAYS
+        delay = delays[min(attempts, len(delays) - 1)]
+        attempts += 1
+        logger.warning("等待运行缓存恢复，%g 秒后自动重试启动", delay)
+        if (
+            config.stop_mower.wait(delay)
+            or shutdown.closing
+            or crash_recovery.cancelled()
+        ):
+            raise MowerExit
+        saved_state = _read_start_state(start_type)
+        if config.stop_mower.is_set() or shutdown.closing or crash_recovery.cancelled():
+            raise MowerExit
+        if saved_state is not None:
+            logger.info("运行缓存已可读取，按原启动方式继续")
+
+
+def _run_mower_worker(saved_state, preparation_serial=None, *, start_type="0"):
+    """Recover failed workers through the existing saved-task boundary."""
     from arknights_mower.utils import crash_recovery
     from arknights_mower.utils.csleep import MowerExit
     from arknights_mower.utils.news_checker import MaintenanceInfo
 
     try:
-        if preparation_serial is None:
-            result = main(saved_state)
-        else:
-            result = main(
-                saved_state,
-                preparation_serial=preparation_serial,
-            )
+        result = _run_with_snapshot_recovery(
+            saved_state, start_type, preparation_serial
+        )
         if isinstance(result, MaintenanceInfo):
             # main has already saved the queue and closed the device session.
             # Serialize this handoff with explicit stop/cancel and timer changes.
@@ -3047,7 +3141,7 @@ def _run_mower_worker(saved_state, preparation_serial=None):
             logger.exception("发送工作线程故障通知失败")
     finally:
         round_stop.cancel()
-        if saved_state.get("_process_crash_recovery"):
+        if saved_state and saved_state.get("_process_crash_recovery"):
             from arknights_mower.utils import crash_recovery
 
             crash_recovery.failed()
@@ -3056,7 +3150,6 @@ def _run_mower_worker(saved_state, preparation_serial=None):
 def _start_mower(
     start_type, preparation_serial=None, *, recovery_state=None, automatic=False
 ):
-    global mower_thread
     from arknights_mower.utils import crash_recovery
     from arknights_mower.utils.instance_supervisor import task_intent
 
@@ -3115,51 +3208,82 @@ def _start_mower(
         config.keep_game_on_stop.clear()
         config.stop_mower.clear()
         round_stop.cancel()
-        # Reset starts must not deserialize a snapshot from an older version.
+        saved_state = _read_start_state(start_type, recovery_state)
+        return _launch_mower_worker(
+            saved_state,
+            start_type,
+            preparation_serial,
+            automatic,
+            recovery_state is not None,
+        )
+
+
+def _read_start_state(start_type, recovery_state=None):
+    """首次读取和重试都从原存档按同一启动方式准备任务。"""
+    from arknights_mower.utils import crash_recovery
+
+    try:
         saved_state = (
             recovery_state
             if recovery_state is not None
-            else ({} if start_type == "2" else (load_state() or {}))
+            else ({} if start_type == "2" else (load_state(strict=True) or {}))
         )
         if start_type == "1" and saved_state:
-            saved_state["tasks"] = []
+            # 等待区的换班也预约干员和床位，条件解除后会重新进入派发队列。
+            saved_state = dict(saved_state, tasks=[], waiting_group_shifts=[])
         elif start_type == "3":
             from arknights_mower.utils.scheduler_task import replan_update_tasks
 
             saved_state = replan_update_tasks(saved_state)
-        mower_thread = Thread(
-            target=_run_mower_worker,
-            args=(saved_state,),
-            kwargs={"preparation_serial": preparation_serial}
-            if preparation_serial is not None
-            else {},
-            daemon=True,
-        )
-        # /task 路由（views/task.py）独立判定「mower 正在运行」，须与本模块同步
-        set_mower_thread(mower_thread)
-        log_stream.clear()
-        try:
-            if not automatic:
-                crash_recovery.request_resume(start_type)
-            task_intent(True, automatic=automatic)
-            if recovery_state is not None and not crash_recovery.status().get(
-                "automatic"
-            ):
-                raise RuntimeError("用户已停止任务，取消自动启动")
-            mower_thread.start()
-        except BaseException:
-            mower_thread = None
-            set_mower_thread(None)
-            config.stop_mower.set()
-            try:
-                wanted = automatic and crash_recovery.status().get("automatic", False)
-                task_intent(wanted, automatic=wanted)
-            except Exception:
-                logger.exception("记录任务停止意图失败，工作线程未启动")
+        return saved_state
+    except Exception as exc:
+        if recovery_state is not None or crash_recovery.is_memory_error(exc):
             raise
-        _cancel_scheduled_start()
+        logger.exception("运行缓存暂时无法读取，交由工作线程自动重试")
+        return None
 
-        return True
+
+def _launch_mower_worker(
+    saved_state, start_type, preparation_serial, automatic, recovering
+):
+    global mower_thread
+    from arknights_mower.utils import crash_recovery
+    from arknights_mower.utils.instance_supervisor import task_intent
+
+    worker_options = {}
+    if start_type in ("1", "3"):
+        worker_options["start_type"] = start_type
+    if preparation_serial is not None:
+        worker_options["preparation_serial"] = preparation_serial
+    mower_thread = Thread(
+        target=_run_mower_worker,
+        args=(saved_state,),
+        kwargs=worker_options,
+        daemon=True,
+    )
+    # /task 路由（views/task.py）独立判定「mower 正在运行」，须与本模块同步
+    set_mower_thread(mower_thread)
+    log_stream.clear()
+    try:
+        if not automatic:
+            crash_recovery.request_resume(start_type)
+        task_intent(True, automatic=automatic)
+        if recovering and not crash_recovery.status().get("automatic"):
+            raise RuntimeError("用户已停止任务，取消自动启动")
+        mower_thread.start()
+    except BaseException:
+        mower_thread = None
+        set_mower_thread(None)
+        config.stop_mower.set()
+        try:
+            wanted = automatic and crash_recovery.status().get("automatic", False)
+            task_intent(wanted, automatic=wanted)
+        except Exception:
+            logger.exception("记录任务停止意图失败，工作线程未启动")
+        raise
+    _cancel_scheduled_start()
+
+    return True
 
 
 @app.route("/crash-recovery/status")
@@ -3370,6 +3494,12 @@ def apply_schedule():
     return {"ok": True, "message": "已按当前排班启动任务"}
 
 
+def _signal_mower_stop(*, keep_game):
+    if keep_game and not config.stop_mower.is_set():
+        config.keep_game_on_stop.set()
+    config.stop_mower.set()
+
+
 def _request_mower_stop(*, preserve_run_intent=False, keep_game=False):
     """Signal a stop without joining the calling worker."""
     from arknights_mower.utils import crash_recovery
@@ -3381,9 +3511,7 @@ def _request_mower_stop(*, preserve_run_intent=False, keep_game=False):
     except Exception:
         logger.exception("记录任务停止意图失败，继续取消工作线程")
     finally:
-        if keep_game and not config.stop_mower.is_set():
-            config.keep_game_on_stop.set()
-        config.stop_mower.set()
+        _signal_mower_stop(keep_game=keep_game)
         round_stop.cancel()
         if not preserve_run_intent:
             try:
@@ -3790,6 +3918,8 @@ def open_file_dialog():
 @app.route("/dialog/folder")
 @require_token
 def open_folder_dialog():
+    if sys.platform == "darwin" and request.args.get("purpose") == "simulator":
+        return conn_send("simulator_folder")
     return conn_send("folder")
 
 
@@ -4185,17 +4315,27 @@ def get_maa_adb_version():
 
         try:
             with device_control.configuration_lock:
-                params = (
-                    device_control.execute(
+                if device_control.active:
+                    check = device_control.execute(
                         lambda device: maa_check_params(device=device)
-                    ).unwrap()
-                    if device_control.active
-                    else maa_check_params()
+                    )
+                    if check.error is not None:
+                        message = f"MAA测试启动失败：{check.error.message}"
+                        logger.error(message, exc_info=check.error.cause)
+                        return {"status": "error", "message": message}
+                    params = check.value
+                else:
+                    params = maa_check_params()
+                preview_command = (
+                    config.conf.custom_screenshot.command
+                    if params.get("bridge_profile", {}).get("screenshot_backend")
+                    == "custom"
+                    else None
                 )
             result = Future()
             Thread(
                 target=_run_maa_connectivity_check,
-                args=(maa_check_command(params), result),
+                args=(maa_check_command(params), result, preview_command),
                 daemon=True,
             ).start()
         except Exception as e:
@@ -4795,6 +4935,10 @@ def _start_maa_resource_update():
 @app.route("/maa-conn-preset")
 @require_token
 def get_maa_conn_presets():
+    from arknights_mower.utils.maa_bridge import PRESET
+
+    if config.conf.device.mumu_app_index is not None:
+        return [PRESET]
     config_path = os.path.join(
         resolve_config_path(config.conf.maa_path), "resource", "config.json"
     )
@@ -4818,6 +4962,8 @@ def get_maa_conn_presets():
     except Exception as e:
         logger.exception(e)
         presets = []
+    if PRESET not in presets:
+        presets.append(PRESET)
     return presets
 
 
@@ -5814,7 +5960,9 @@ def update_active_weekly_plan():
 
         manager = get_weekly_plan_manager()
         plan_options = {}
-        if "inventory_config" in req:
+        if "source_inventory_config" in req:
+            plan_options["source_inventory_config"] = req["source_inventory_config"]
+        if plan_data is not None and "inventory_config" in req:
             plan_options["inventory_config"] = req["inventory_config"]
         if create_only:
             # 配置请求锁覆盖名称核对与后续写入。
@@ -5824,8 +5972,6 @@ def update_active_weekly_plan():
                     "message": "同名方案已存在",
                 }, 409
             plan_options["create_only"] = True
-            if "source_inventory_config" in req:
-                plan_options["source_inventory_config"] = req["source_inventory_config"]
 
         # 在写入任一方案前检查两份草稿，防止自动切换后旧页面覆盖目标方案。
         source = manager.get_active_plan_key()
@@ -5844,19 +5990,13 @@ def update_active_weekly_plan():
                 "binding_revision"
             ):
                 return _weekly_plan_conflict()
-        if (
-            not create_only
-            and "source_inventory_config" in req
-            and not manager.set_inventory_config(source, req["source_inventory_config"])
-        ):
-            return {"error": "Invalid source plan inventory config"}, 400
-
         if plan_data is not None:
             if not manager.create_or_update_plan(active_key, plan_data, **plan_options):
                 return {"error": f"Failed to create or update plan '{active_key}'"}, 400
-        else:
-            if not manager.set_active_plan(active_key):
+        elif not manager.set_active_plan(active_key, **plan_options):
+            if active_key not in manager.get_plans():
                 return {"error": f"Plan '{active_key}' not found"}, 404
+            return {"error": "Invalid weekly plan or inventory config"}, 400
 
         new_plan = manager.get_plan(active_key) or []
         return {
@@ -6281,6 +6421,7 @@ app.register_blueprint(task_bp)
 app.register_blueprint(db_admin_bp)
 app.register_blueprint(software_update_bp)
 app.register_blueprint(network_bp)
+app.register_blueprint(recruitment_bp)
 app.register_blueprint(relay_bp)
 
 

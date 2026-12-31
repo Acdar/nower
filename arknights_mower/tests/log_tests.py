@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from logging.handlers import QueueListener
 from pathlib import Path
-from queue import Queue
+from queue import Full, Queue
 from unittest.mock import Mock, patch
 
 from arknights_mower.utils import config, log, path
@@ -66,6 +66,16 @@ class LogFileHandlerTest(MultiProcessLogTestBase):
         )
         self.assertEqual(log.fhlr.backupCount, RUNTIME_LOG_RETENTION_HOURS)
         self.assertEqual(log.fhlr.interval, 3600)
+
+    def test_manager_uses_separate_rotating_log(self):
+        log.init_file_logging(manager=True)
+        log.logger.info("设备连接测试通过")
+        directory = Path(self._tmp) / "log"
+        self.assertIn(
+            "设备连接测试通过", (directory / "manager.log").read_text(encoding="utf-8")
+        )
+        self.assertFalse((directory / "runtime.log").exists())
+        self.assertIsNone(log.get_screenshot_store())
 
     def test_existing_error_archives_start_hourly_cleanup(self):
         errors = path.get_path("@app/screenshot") / "errors"
@@ -254,6 +264,42 @@ class MultiProcessLoggingTest(MultiProcessLogTestBase):
         log.logger.info("forwarded-msg")
         record = q.get(timeout=2)
         self.assertEqual(record.getMessage(), "forwarded-msg")
+
+    def test_full_child_queue_reports_dropped_records_when_delivery_resumes(self):
+        q = Queue(maxsize=1)
+        log.bind_mp_queue(q)
+        handler = log.mp_queue_handler
+
+        def emit(message):
+            record = logging.makeLogRecord({"msg": "child %s", "args": (message,)})
+            handler.handle(record)
+            self.assertEqual(record.getMessage(), f"child {message}")
+
+        with patch.object(handler, "handleError") as handle_error:
+            emit("first")
+            emit("second")
+            emit("third")
+            handle_error.assert_not_called()
+            self.assertEqual(q.get_nowait().getMessage(), "child first")
+            emit("fourth")
+            resumed = q.get_nowait().getMessage()
+            self.assertIn("省略 2 条", resumed)
+            self.assertIn("child fourth", resumed)
+            emit("last")
+            self.assertEqual(q.get_nowait().getMessage(), "child last")
+
+    def test_listener_retries_sentinel_when_full_queue_drains(self):
+        q = Queue(maxsize=1)
+        q.put_nowait("last record")
+        listener = QueueListener(q)
+
+        def drain_then_report_full():
+            q.get_nowait()
+            raise Full
+
+        with patch.object(listener, "enqueue_sentinel", drain_then_report_full):
+            log._stop_listener(listener)
+        self.assertIs(q.get_nowait(), listener._sentinel)
 
 
 class LiveLogTruncationTest(MultiProcessLogTestBase):

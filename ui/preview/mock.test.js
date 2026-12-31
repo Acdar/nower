@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { items as sharedItems } from '../../arknights_mower/data/growth_values.json'
 import { createPinia } from 'pinia'
 import { useGuiStore } from '../src/stores/gui.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -21,6 +22,28 @@ afterEach(() => {
 })
 
 describe('offline preview', () => {
+  it('clears a custom switch time only when leaving the active plan', async () => {
+    const client = axios.create({
+      adapter: createPreviewAdapter(createPreviewData({ maa_weekly_plan_active: '常规' }))
+    })
+    const path = '/weekly-plans/active'
+    await client.post(path, { active: '活动', plan: [] })
+    await client.post('/weekly-plans/activity-fallback', {
+      source: '活动',
+      target: '常规',
+      switch_time: 250
+    })
+    expect(
+      (await client.post(path, { active: '活动' })).data.activity_fallback_switch_times
+    ).toEqual({
+      活动: 250
+    })
+    expect((await client.post(path, { active: '常规' })).data).toMatchObject({
+      activity_fallbacks: { 活动: '常规' },
+      activity_fallback_switch_times: {}
+    })
+  })
+
   it('keeps both saved plans when a create-only request repeats a known name', async () => {
     const client = axios.create({
       adapter: createPreviewAdapter(createPreviewData({ maa_weekly_plan_active: '当前方案' }))
@@ -53,6 +76,14 @@ describe('offline preview', () => {
     const path = '/report/recycling_history'
     const { data: all } = await client.get(path)
     expect(all.total).toBe(4)
+    expect(all.comparison.extra_rate).toBeCloseTo(0.05137464987935782, 10)
+    expect(all.comparison.per_material).toBeCloseTo(22.683501358461147, 10)
+    expect(all.comparison.qualities).toEqual([
+      { rarity: 2, probability: expect.closeTo(0.4091785930442247, 10) },
+      { rarity: 3, probability: expect.closeTo(0.46890991717992275, 10) },
+      { rarity: 4, probability: expect.closeTo(0.11698597182805576, 10) },
+      { rarity: 5, probability: expect.closeTo(0.004925517947796719, 10) }
+    ])
     expect(all.qualities.reduce((sum, item) => sum + item.count, 0)).toBe(20)
     const { today } = data.recycling
     const { data: daily } = await client.get(path, { params: { startDate: today, endDate: today } })
@@ -64,6 +95,10 @@ describe('offline preview', () => {
       { rarity: 4, count: 1 }
     ])
     expect(daily.comparison.expected_sanity).toBeCloseTo(6 * daily.comparison.per_material)
+    expect(daily.comparison.actual_sanity).toBeCloseTo(
+      2 * sharedItems['30063'].value + 3 * sharedItems['30012'].value + sharedItems['30034'].value,
+      10
+    )
     expect(daily.comparison.actual_sanity).toBeLessThan(all.comparison.actual_sanity)
     expect((await client.get(path + '?endDate=2000-01-01')).data.total).toBe(0)
   })
@@ -277,6 +312,29 @@ describe('offline preview', () => {
     await client.patch('/conf', { waiting_scene: { LOADING: [5, 15] } })
     expect(initial).toEqual({ waiting_scene: { LOADING: [4, 20] } })
     expect(createPreviewConfiguration({}).waiting_scene.LOADING).toEqual([2, 30])
+  })
+
+  it.each([
+    [{}, 9, 1],
+    [{ recruit_gap: false, recruit_auto_5: 'hand' }, 9, 1],
+    [{ recruit_gap: -1, recruit_auto_5: 0 }, 9, 1],
+    [{ recruit_gap: Number.POSITIVE_INFINITY, recruit_auto_5: Number.NaN }, 9, 1],
+    [{ recruit_gap: null, recruit_auto_5: '2' }, 9, 1],
+    [{ recruit_gap: 0, recruit_auto_5: 1 }, 0, 1],
+    [{ recruit_gap: 3.5, recruit_auto_5: 2 }, 3.5, 2]
+  ])('serves valid recruitment settings for preview input %j', async (settings, gap, autoFive) => {
+    const initial = { ...settings, recruit_enable: false, recruit_auto_only5: true }
+    const original = structuredClone(initial)
+    const client = axios.create({
+      adapter: createPreviewAdapter(createPreviewData(createPreviewConfiguration(initial)))
+    })
+    expect((await client.get('/conf')).data).toMatchObject({
+      recruit_gap: gap,
+      recruit_auto_5: autoFive,
+      recruit_enable: false,
+      recruit_auto_only5: true
+    })
+    expect(initial).toEqual(original)
   })
 
   it('merges appearance edits independently without changing business configuration', async () => {
@@ -607,9 +665,10 @@ describe('offline preview', () => {
     const original = structuredClone(data)
     const client = axios.create({ adapter: createPreviewAdapter(data) })
     const presets = (await client.get('/maa-conn-preset')).data
-    expect(presets).toEqual(['General'])
+    expect(presets).toEqual(['General', 'MowerBridge'])
+    expect(data.config.maa_conn_preset).toBe('General')
     presets.push('changed response')
-    expect((await client.get('/maa-conn-preset')).data).toEqual(['General'])
+    expect((await client.get('/maa-conn-preset')).data).toEqual(['General', 'MowerBridge'])
     const status = (await client.get('/device/performance-test')).data
     expect(status).toMatchObject({ status: 'idle', id: null })
     expect(status.message).toContain('离线预览')

@@ -147,6 +147,13 @@ function maaSummary(config, context) {
       ? `日常结束后恢复主题“${text(config.maa_restore_theme)}”`
       : ''
   if (context.android) return { tone: 'managed', lines: ['MAA 由 Android 应用管理', theme] }
+  if (config.device_profile?.mumu_app_index != null && (context.managed || text(config.maa_path)))
+    return { tone: 'managed', lines: ['MAA 连接所选 MuMu 应用', theme] }
+  if (config.maa_conn_preset === 'MowerBridge' && (context.managed || text(config.maa_path)))
+    return {
+      tone: context.managed ? 'managed' : 'ok',
+      lines: ['MAA 沿用设备的截图和触控方式', theme]
+    }
   if (context.managed) return { tone: 'managed', lines: ['MAA 连接由多开管理器配置', theme] }
   if (!text(config.maa_path))
     return enabledMaaTasks(config).length
@@ -230,8 +237,8 @@ function accountSummary(config, context) {
 
 function networkSummary(config, context) {
   const access = text(config.webview?.token)
-    ? `允许远程访问 · 端口 ${config.webview?.port || '自动分配'}`
-    : '仅允许本机访问'
+    ? `已设置 Token · 端口 ${config.webview?.port || '自动分配'}`
+    : '未设置 Token'
   if (!context.extraVisible && !context.webAccessEditable)
     return { tone: 'managed', lines: ['由多开管理器统一管理'] }
   return { tone: 'ok', lines: [access, context.relay ? '当前页面通过中转打开' : ''] }

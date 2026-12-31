@@ -154,24 +154,33 @@ Release 任务在全部平台构建成功后附加五个 Mower 产物，并生�
 
 ## 构建检查
 
+- 三个桌面平台的主程序和多开管理器[共用一份 Python 模块归档](../.agents/notes/implemented/process/2026-12-30-shared-desktop-pyz.zh.md)。
+  `server.py` 和 `webview_ui.py` 随项目源码单独分发，避免只修改入口逻辑就触发 OTA 重发整个归档。
+  每个入口都可以单独与运行目录一起复制。升级 PyInstaller 时需要分别验证两个入口的启动和独立更新。
 - 三个平台的构建都在安装依赖之后、PyInstaller 打包之前运行
   `scripts/prune_opencv.py`，移除 OpenCV 中不使用的 videoio FFmpeg 插件和
   级联分类器数据。脚本先把候选文件移到暂存目录并冒烟调用核心识别 API，通过
   后才真正删除，失败则回滚。
 - Windows 构建下载并校验固定版本的 UPX，PyInstaller 通过 `PATH` 使用它压缩
-  支持的 PE 文件。构建在打包前检查可执行文件的 PE 架构。
+  支持的 PE 文件。构建在打包前检查 PE 架构、共享归档和原生库加载，分别运行两个入口的
+  `--repair-permissions --help`，然后用 Deflate 级别 9 生成 ZIP。
+- Android 构建在中间镜像中检查 Python 扩展和随包共享库，只对含调试段的文件移除调试信息。
+  导出前在最终的 ARM64 镜像中验证原生依赖。
 - Linux 构建将随包原生库中的 DWARF 调试信息单独上传到该次构建的 Actions 构件，
   在独立包里保留调试文件名及其校验值。调试符号的[加载方法](../docs/cookbook/packaging.md#3-linux)
   适用于相同版本和架构的同一次构建。构建检查主程序、`CHANGELOG.md` 和必要资源，
-  验证 ELF 架构及动态库解析结果。构建流程在 Xvfb 中启动解包后的主程序，使用独立数据目录，
+  验证 ELF 架构及动态库解析结果。解包后检查共享归档，并运行多开管理器的帮助命令。
+  构建流程在 Xvfb 中启动解包后的主程序，使用独立数据目录，
   等待实例登记为就绪且对应端口的主窗口可见，并核对 HTTP 首页内容与包内 `index.html` 一致。
   启动画面或托盘等桌面子进程在检查期间抛出未处理异常时，构建失败。
 - macOS spec 显式收集 pywebview Cocoa 后端依赖和当前 wheel 中存在的
-  onnxruntime 动态库，并将主程序与多开管理器放入 `.app/Contents/MacOS`。
-  构建任务分别检查多开管理器与主程序 GUI，并通过 `MOWER_DATA_DIR` 将冒烟产生的
-  配置、日志和数据库隔离到 runner 临时目录。冒烟后再次检查应用目录结构、
-  Mach-O 架构、外部动态库和 ad-hoc 签名，最后生成包含 `.app` 与
-  `Applications` 快捷方式的压缩 DMG。
+  onnxruntime 动态库。打开 DMG，将 `arknights_mower` 文件夹拖到旁边的 `Applications` 快捷方式，
+  即可同时安装两个应用。打开文件夹中的 `mower.app` 启动单实例，打开 `manager.app` 启动多开管理器。
+  只用单实例时，也可单独拖入 `mower.app`。多开管理器调用同目录的 `mower.app/Contents/MacOS/manager`，
+  因此更新 `mower.app` 时也会更新管理器。DMG 根目录保留指向 `arknights_mower/mower.app`
+  的隐藏符号链接，供已安装的更新器读取版本并提取主应用。
+  构建任务检查两个应用的默认入口，分别启动并通过 `MOWER_DATA_DIR` 将配置、日志和数据库
+  隔离到 runner 临时目录，随后检查目录结构、Mach-O 架构、外部动态库和 ad-hoc 签名。
 
 任意架构、动态库或冒烟检查失败时，对应构建任务失败，Release 任务不会执行。
 PyInstaller 只在 Windows 使用 UPX；Linux 不执行 UPX 压缩，macOS spec 也显式
@@ -198,10 +207,10 @@ workflow 不读取代码签名 secrets。
 
 ## Windows ARM64
 
-当前平台矩阵不包含 Windows ARM64。仓库锁定的
-[`opencv-python-headless==4.11.0.86`](https://pypi.org/project/opencv-python-headless/4.11.0.86/)
-和 [`rjieba==0.2.2`](https://pypi.org/project/rjieba/0.2.2/) 没有
-`win_arm64` wheel，现有依赖安装步骤无法产出完整的 Windows ARM64 构建。
+当前平台矩阵不包含 Windows ARM64。
+[`opencv-python-headless==5.1.0.95`](https://pypi.org/project/opencv-python-headless/5.1.0.95/)
+已提供 `win_arm64` wheel。仓库锁定的 [`rjieba==0.2.2`](https://pypi.org/project/rjieba/0.2.2/)
+仍缺少该平台的 wheel，现有依赖安装步骤无法产出完整的 Windows ARM64 构建。
 
 在依赖提供对应 wheel，或者仓库确定并验证固定版本的源码构建方案之前，
 Windows ARM64 继续暂缓，避免它阻塞其他平台的 Release。

@@ -720,7 +720,7 @@ describe('settings page', () => {
     expect(device).toContain('settings-nav-description--issue')
     expect(device).toContain('未选择模拟器或设备')
     // 指针停在这一行上时显示问题的完整说明。
-    expect(device).toContain('title="连接与启动：未选择模拟器或设备，无法执行任务。"')
+    expect(device).toContain('data-tip="连接与启动：未选择模拟器或设备，无法执行任务。"')
     expect(settingsNavRow(html, 'intervals')).not.toContain('settings-nav-description--issue')
   })
 

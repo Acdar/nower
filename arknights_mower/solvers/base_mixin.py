@@ -43,7 +43,10 @@ from arknights_mower.utils.selection_branch import (
     branch_filter_state,
     set_branch_menu_open,
 )
-from arknights_mower.utils.selection_order import selection_slot
+from arknights_mower.utils.selection_order import (
+    selection_slot,
+    stationary_selection_buttons,
+)
 from arknights_mower.utils.station_filter import read_station_filter
 from arknights_mower.utils.swipe import NOINERTIA_OFFSET
 
@@ -93,11 +96,35 @@ class AgentPageNotAdvanced(AgentSelectionNotReady):
 
 
 class AgentSelectionPageChanged(AgentSelectionNotReady):
-    """选人已退出到入住信息页，禁止继续筛选复位或选人输入。"""
+    """选人页已变化或被遮挡，交给调用方重新确认页面后再操作。"""
 
 
 class RoomEntryUnconfirmed(RuntimeError):
     """房间导航结束时尚未确认目标房间画面。"""
+
+
+class _ProfessionFilterRetry:
+    """同一次筛选操作最多补点两次，每次都要重新确认画面稳定。"""
+
+    def __init__(self, poll_interval):
+        self.interval = max(1.0, 3 * poll_interval)
+        self.remaining = 2
+        self.previous = None
+        self.stable_since = 0.0
+
+    def restart(self, state):
+        self.previous = state
+        self.stable_since = perf_counter()
+
+    def take_if_stable(self, state):
+        if state is None or state != self.previous:
+            self.restart(state)
+            return False
+        if not self.remaining or perf_counter() - self.stable_since < self.interval:
+            return False
+        self.remaining -= 1
+        self.previous = None
+        return True
 
 
 def agent_card_selected(img, scope, *, train=False):
@@ -1465,6 +1492,7 @@ class BaseMixin:
         visible_only=False,
         card_scopes=None,
         quick_check=None,
+        interrupt_on_connecting=False,
     ):
         """校验当前名单；低帧率适配还要求连续两帧的位置和名字一致。"""
         seed_image = observation.image if observation is not None else None
@@ -1502,6 +1530,8 @@ class BaseMixin:
             connecting = self.find("connecting")
             capture_time = perf_counter() - started
             if connecting:
+                if interrupt_on_connecting:
+                    raise AgentSelectionPageChanged("选人名单复核遇到联网遮罩")
                 previous = None
                 stable = False
                 stable_matches = 0
@@ -1762,7 +1792,7 @@ class BaseMixin:
         if profession == "ALL":
             if not self._profession_highlighted(position):
                 self.tap(position, interval=0.1)
-                self._wait_for_profession_filter(position)
+                self._wait_for_profession_filter(position, reset_labels=label_pos[1:])
             return
         active = [
             label
@@ -1778,7 +1808,10 @@ class BaseMixin:
             if len(active) != 1 or active == [profession]:
                 # 已限制到分支或高亮不明时，先恢复 ALL，再选择完整职业。
                 self.tap(label_pos_map["ALL"], interval=0.1)
-                self._wait_for_profession_filter(label_pos_map["ALL"], label_pos[1:])
+                labels = label_pos[1:]
+                self._wait_for_profession_filter(
+                    label_pos_map["ALL"], labels, reset_labels=labels
+                )
             others = [
                 pos for label, pos in label_pos_map.items() if label != profession
             ]
@@ -1796,18 +1829,38 @@ class BaseMixin:
         red, _, blue = self.get_color(position)
         return blue >= 240 and int(blue) - int(red) >= 100
 
-    def _wait_for_profession_filter(self, position, others=()):
+    def _profession_reset_state(self, labels):
+        buttons = self._profession_filter_buttons(stationary_only=True)
+        if len(buttons) != 1 or buttons[0][1] >= 1650 or self.find("connecting"):
+            return None
+        active = [pos for pos in labels if self._profession_highlighted(pos)]
+        if len(active) == 1:
+            return buttons[0], active[0]
+        return None
+
+    def _wait_for_profession_filter(self, position, others=(), *, reset_labels=()):
         # 普通设备收到反馈即继续；仅未生效时轮询，两种模式保留相同的等待预算。
         poll_interval, max_attempts = self.selection_transition_timing()
+        retry = _ProfessionFilterRetry(poll_interval) if reset_labels else None
         for attempt in range(max_attempts):
-            if attempt:
-                self.sleep(poll_interval)
+            if config.stop_mower.is_set():
+                raise MowerExit
             self.require_agent_selection_page()
-            if self._profession_highlighted(position) and not any(
+            selected = self._profession_highlighted(position)
+            if selected and not any(
                 self._profession_highlighted(pos) for pos in others
             ):
                 self.record_operation_feedback(attempt)
                 return
+            if attempt + 1 == max_attempts:
+                break
+            # 只补点“全部”。重复点击单个职业可能展开分支菜单。
+            if retry is not None and retry.remaining:
+                state = None if selected else self._profession_reset_state(reset_labels)
+                if retry.take_if_stable(state):
+                    self.tap(position, interval=poll_interval)
+                    continue
+            self.sleep(poll_interval)
         raise AgentSelectionNotReady("职业筛选尚未生效，返回房间重试")
 
     def _close_profession_filter(self):
@@ -1816,26 +1869,9 @@ class BaseMixin:
 
     def _profession_filter_buttons(self, *, stationary_only=False):
         img = getattr(getattr(self, "recog", None), "_img", None)
-        if isinstance(img, np.ndarray) and img.shape == (1080, 1920, 3):
-            buttons = []
-            # 核对静止按钮的底色和文字，保留同时命中两端的过渡帧。
-            for resource, y, positions in (
-                ("confirm_blue", 990, (1609, 1724)),
-                ("confirm_train", 997, (1554, 1669)),
-            ):
-                template = loadres(resource)
-                h, w = template.shape[:2]
-                for x in positions:
-                    region = img[y : y + h, x : x + w]
-                    if cv2.norm(region, template, cv2.NORM_L1) > 12 * template.size:
-                        continue
-                    score = cv2.matchTemplate(region, template, cv2.TM_CCOEFF_NORMED)
-                    if score.item() >= 0.95:
-                        buttons.append((resource, x, y))
-            if buttons:
-                return tuple(buttons)
-        if stationary_only:
-            return ()
+        buttons = stationary_selection_buttons(img)
+        if buttons or stationary_only:
+            return buttons
         # 遮挡、移动中的按钮和非标准画面继续按原模板定位。
         return tuple(
             (resource, button[0][0], button[0][1])
@@ -1846,10 +1882,8 @@ class BaseMixin:
     def _set_profession_filter_open(self, opened):
         """按确认按钮位置开关侧栏，原位置持续不变时有限补点。"""
         poll_interval, max_attempts = self.selection_transition_timing()
-        retry_interval = max(1.0, 3 * poll_interval)
-        previous = None
-        stable_since = perf_counter()
-        taps = 0
+        retry = _ProfessionFilterRetry(poll_interval)
+        first_tap = True
         for attempt in range(max_attempts + 1):
             if config.stop_mower.is_set():
                 raise MowerExit
@@ -1864,17 +1898,12 @@ class BaseMixin:
                 return
             if attempt == max_attempts:
                 break
-            now = perf_counter()
             # 缺失、冲突或移动中的按钮不能证明上一次点击未生效。
-            if state is None or buttons != previous:
-                stable_since = now
-            previous = buttons
-            if state is not None and (
-                taps == 0 or (taps < 3 and now - stable_since >= retry_interval)
-            ):
+            observation = buttons if state is not None else None
+            if (first_tap and state is not None) or retry.take_if_stable(observation):
                 self.tap((1860, 60), interval=0.1)
-                taps += 1
-                stable_since = perf_counter()
+                first_tap = False
+                retry.restart(buttons)
             else:
                 self.sleep(poll_interval)
         action = "打开" if opened else "关闭"

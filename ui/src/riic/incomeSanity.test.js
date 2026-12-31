@@ -211,17 +211,32 @@ it('uses editable marginal yellow certificate and credit values, including zero'
   expect(changed.unitValues.recruitment).toBeCloseTo(2.8)
   expect(changed.unitValues.clue).toBe(0.4)
 })
-it('values one ordinary recycle cycle plus its long-run extra rewards', () => {
+it.each([50, 60])('resets recycling points after two scoring draws of %i', (points) => {
   const model = {
+    points_by_rarity: { 2: points, 4: 0 },
     ordinary: [
-      { name: 'A', weight: 1, points: 20 },
-      { name: 'B', weight: 3, points: 0 }
+      { name: '装置', weight: 1 },
+      { name: '改量装置', weight: 3 }
     ],
-    extra: [{ name: 'C', weight: 1 }],
+    extra: [{ name: '聚合剂', weight: 1 }],
     point_threshold: 100
   }
-  expect(recyclingIncomeValue({ A: 4, B: 8, C: 20 }, model)).toBe(8)
-  expect(recyclingIncomeValue({ A: 4, B: 8 }, model)).toBeNull()
+  expect(recyclingIncomeValue({ 装置: 4, 改量装置: 8, 聚合剂: 20 }, model)).toBeCloseTo(
+    (8 * 7 + 20) / 9,
+    10
+  )
+  expect(recyclingIncomeValue({ 装置: 4, 改量装置: 8 }, model)).toBeNull()
+})
+it('counts one material per recycling cycle, including extra-pool draws', () => {
+  const automatic = createIncomeSanityValuation(sharedPrices)
+  expect(automatic.unitValues.recycle).toBeCloseTo(22.683501358461147, 10)
+  const result = calculateIncomeSanity(summary(), automatic, simulation())
+  expect(result.parts.find((part) => part.key === 'recycle').value).toBeCloseTo(
+    11.341750679230573,
+    10
+  )
+  const manual = { ...sharedPrices, income_unit_values: { recycle: 0 } }
+  expect(createIncomeSanityValuation(manual).unitValues.recycle).toBe(0)
 })
 it('marks nonzero unpriced costs as partial and keeps zero prices distinct', () => {
   const values = valuation()

@@ -1,5 +1,5 @@
 import copy
-import os
+import sqlite3
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from threading import Event, Lock, Timer
@@ -10,9 +10,7 @@ from arknights_mower.utils import config, rapidocr
 from arknights_mower.utils.activity_observations import restore_observations
 from arknights_mower.utils.crash_recovery import is_memory_error
 from arknights_mower.utils.csleep import MowerExit, cancellation_scope, csleep
-from arknights_mower.utils.csv_utils import EmptyDataError, read_csv_rows
 from arknights_mower.utils.datetime import get_server_time
-from arknights_mower.utils.depot import 创建csv, 创建json
 from arknights_mower.utils.device.application import (
     RECOVERABLE_DEVICE_ERRORS,
     create_device_control,
@@ -23,7 +21,6 @@ from arknights_mower.utils.log import logger
 from arknights_mower.utils.long_task_windows import long_task_schedule
 from arknights_mower.utils.news_checker import MaintenanceInfo, NewsChecker
 from arknights_mower.utils.operators import Operator
-from arknights_mower.utils.path import get_path
 from arknights_mower.utils.resource_pkg import (
     refresh_resource_at_boundary,
     resource_task_session,
@@ -34,12 +31,7 @@ from arknights_mower.utils.scene_recovery import (
     SceneRestartBudget,
     scene_restart_scope,
 )
-from arknights_mower.utils.scheduler_task import (
-    MAINTENANCE_TASK_TYPES,
-    find_next_task,
-    protect_priority_tasks,
-    staffing_recognizer,
-)
+from arknights_mower.utils.scheduler_task import MAINTENANCE_TASK_TYPES
 from arknights_mower.utils.scheduler_task_restore import restore_scheduler_tasks
 
 if TYPE_CHECKING:
@@ -473,14 +465,6 @@ def _wait_before_early_login_retry(now=None):
     return True
 
 
-def _read_depot_scan_timestamp(path):
-    try:
-        _, rows = read_csv_rows(path)
-        return int(rows[-1][0])
-    except (EmptyDataError, IndexError, ValueError):
-        return None
-
-
 # 执行自动排班
 def main(saved_state, *, preparation_serial=None):
     global base_scheduler, _startup_maintenance_tasks
@@ -644,10 +628,6 @@ def _resume_device_dispatch(scheduler=None, failure=None):
     return device
 
 
-def _next_scheduler_task():
-    return find_next_task(base_scheduler.tasks, op_data=base_scheduler.op_data)
-
-
 @dataclass
 class _StartupSceneRecovery:
     restart_budget: SceneRestartBudget = field(default_factory=SceneRestartBudget)
@@ -691,11 +671,26 @@ def _recover_startup_scene(scheduler, recovery):
     return False
 
 
+def _missing_operator_observation(operator):
+    # 空闲干员可以没有观测时间。current_index 属性在旧缓存缺字段时会返回 -1。
+    return (
+        getattr(operator, "mood", None) is None
+        or not hasattr(operator, "time_stamp")
+        or getattr(operator, "depletion_rate", None) is None
+        or getattr(operator, "current_room", None) is None
+        or getattr(operator, "current_index", None) is None
+        or (isinstance(operator, Operator) and "current_index" not in vars(operator))
+    )
+
+
 def simulate(saved):
     """
     具体调用方法可见各个函数的参数说明
     """
+    from arknights_mower.utils import crash_recovery
+
     logger.info("已载入全局配置空间")
+    process_recovery = bool(saved and saved.get("_process_crash_recovery"))
     tasks = (
         [
             task
@@ -719,9 +714,9 @@ def simulate(saved):
             if saved and saved.get("_restart_game"):
                 base_scheduler.restart_game()
                 saved["_restart_game"] = False
-            elif not (
-                saved and saved.get("_process_crash_recovery")
-            ) and not _recover_startup_scene(base_scheduler, startup_scene_recovery):
+            elif not process_recovery and not _recover_startup_scene(
+                base_scheduler, startup_scene_recovery
+            ):
                 return
             base_scheduler._process_recovery_occurred_at = (
                 saved.get("_process_crash_occurred_at") if saved else None
@@ -730,7 +725,7 @@ def simulate(saved):
             # 首轮任务开始前必须暂缓副表判断，避免把“未知”误判成“不在工作”。
             base_scheduler.defer_backup_plan_until_mood_read = (
                 not saved
-                or bool(saved.get("_process_crash_recovery"))
+                or process_recovery
                 or bool(saved.get("initial_mood_pending", False))
                 or config.conf.automatic_rescue_enable
                 or config.conf.test_mood_calculation
@@ -804,30 +799,27 @@ def simulate(saved):
     _apply_version_update_resting_threshold(
         NewsChecker.get_major_maintenance(), base_scheduler
     )
+    reobserve_operators = False
     if saved and not saved.get("_process_crash_no_snapshot"):
         try:
             for k, v in saved["operators"].items():
                 if k not in base_scheduler.op_data.operators:
                     base_scheduler.op_data.add(Operator(k, ""))
-                    # 只复制心情数据
                 base_scheduler.op_data.select_group_binding(k, v.group)
-                base_scheduler.op_data.operators[k].mood = v.mood
-                base_scheduler.op_data.operators[k].time_stamp = v.time_stamp
-                base_scheduler.op_data.operators[k].depletion_rate = v.depletion_rate
-                base_scheduler.op_data.operators[k].current_room = v.current_room
-                base_scheduler.op_data.operators[k].current_index = v.current_index
-                base_scheduler.op_data.operators[k].dorm_position_version = getattr(
-                    v, "dorm_position_version", 0
-                )
-                base_scheduler.op_data.operators[k].dorm_recovery_room = getattr(
-                    v, "dorm_recovery_room", ""
-                )
-                base_scheduler.op_data.operators[k].dorm_recovery_index = getattr(
-                    v, "dorm_recovery_index", -1
-                )
-                base_scheduler.op_data.operators[k].resting_from_train = getattr(
-                    v, "resting_from_train", False
-                )
+                operator = base_scheduler.op_data.operators[k]
+                if not process_recovery and _missing_operator_observation(v):
+                    reobserve_operators = True
+                    base_scheduler.defer_backup_plan_until_mood_read = True
+                else:
+                    operator.mood = v.mood
+                    operator.time_stamp = v.time_stamp
+                    operator.depletion_rate = v.depletion_rate
+                    operator.current_room = v.current_room
+                    operator.current_index = v.current_index
+                operator.dorm_position_version = getattr(v, "dorm_position_version", 0)
+                operator.dorm_recovery_room = getattr(v, "dorm_recovery_room", "")
+                operator.dorm_recovery_index = getattr(v, "dorm_recovery_index", -1)
+                operator.resting_from_train = getattr(v, "resting_from_train", False)
                 for attr, default in (
                     ("mood_is_prediction", False),
                     ("rest_mood_release_limit", None),
@@ -842,14 +834,8 @@ def simulate(saved):
                     ("dorm_roommate_roster", ()),
                     ("dorm_recipient_roster", getattr(v, "dorm_recovery_roster", ())),
                 ):
-                    setattr(
-                        base_scheduler.op_data.operators[k],
-                        attr,
-                        copy.deepcopy(getattr(v, attr, default)),
-                    )
-                base_scheduler.op_data.operators[k].dorm_recovery_fixed = getattr(
-                    v, "dorm_recovery_fixed", ()
-                )
+                    setattr(operator, attr, copy.deepcopy(getattr(v, attr, default)))
+                operator.dorm_recovery_fixed = getattr(v, "dorm_recovery_fixed", ())
             if saved.get("calculated_mood") is not None:
                 from arknights_mower.utils.calculated_mood import CalculatedMood
 
@@ -956,17 +942,19 @@ def simulate(saved):
                 "daily_event_sign_in_attempt"
             )
             base_scheduler.task_count = saved["task_count"]
-            if len(base_scheduler.op_data.backup_plans) > 0 and not saved.get(
-                "_process_crash_recovery"
-            ):
-                # 启动的时候按照条件触发副表
-                base_scheduler.backup_plan_solver()
+        except (MowerExit, *RECOVERABLE_DEVICE_ERRORS):
+            raise
         except Exception as ex:
-            if is_memory_error(ex) or saved.get("_process_crash_recovery"):
+            if is_memory_error(ex) or process_recovery:
                 raise
-            logger.exception(ex)
+            raise crash_recovery.SnapshotRestoreError("未能完整恢复运行缓存") from ex
+        if (
+            not reobserve_operators
+            and not process_recovery
+            and base_scheduler.op_data.backup_plans
+        ):
+            base_scheduler.backup_plan_solver()
     from arknights_mower.solvers.emergency import RESUME_META
-    from arknights_mower.solvers.skland import enabled_sign_in_accounts
     from arknights_mower.utils.emergency_recovery import ORDINARY_SHIFTS
     from arknights_mower.utils.scheduler_task import SchedulerTask
 
@@ -998,13 +986,13 @@ def simulate(saved):
         base_scheduler.tasks.insert(0, SchedulerTask(time=datetime.now()))
     while True:
         try:
-            if saved and saved.get("_process_crash_recovery"):
-                from arknights_mower.utils.crash_recovery import reconcile_scheduler
-
-                reconcile_scheduler(base_scheduler)
+            if process_recovery:
+                crash_recovery.reconcile_scheduler(base_scheduler)
+            elif reobserve_operators:
+                logger.warning("缓存中的干员观测不完整，保留待办并重新读取驻员和心情")
+                crash_recovery.observe_scheduler(base_scheduler)
+                crash_recovery.checkpoint_start(base_scheduler, observed=True)
             else:
-                from arknights_mower.utils import crash_recovery
-
                 crash_recovery.checkpoint_start(base_scheduler)
             break
         except RECOVERABLE_DEVICE_ERRORS as exc:
@@ -1015,7 +1003,20 @@ def simulate(saved):
                 return
         except MowerExit:
             return
+        except Exception as exc:
+            if not reobserve_operators or is_memory_error(exc):
+                raise
+            raise crash_recovery.SnapshotRestoreError(
+                "未能重新读取并保存驻员和心情"
+            ) from exc
     base_scheduler._state_restore_complete = True
+    from arknights_mower.solvers.daily_tasks import dispatch_daily_tasks
+    from arknights_mower.utils.recruitment_actions import restore_pending
+
+    try:
+        restore_pending(base_scheduler)
+    except (OSError, sqlite3.Error) as exc:
+        logger.warning("未能恢复排队中的公招操作：%s", exc)
     if saved:
         base_scheduler._resume_waiting_run_orders()
         base_scheduler._request_run_order_restoration_observations()
@@ -1061,241 +1062,61 @@ def simulate(saved):
                 base_scheduler._idle_sleep(0)
                 if config.maintenance_recheck.is_set():
                     continue
-            if _next_scheduler_task() is not None:
-                idle_started = datetime.now()
-                # 维护避让先于日常任务和等待预算，包含从存档恢复的专精换人。
-                protect_priority_tasks(
-                    base_scheduler.tasks,
-                    op_data=getattr(base_scheduler, "op_data", None),
-                    recog=staffing_recognizer(base_scheduler),
-                )
-                remaining_time = (
-                    _next_scheduler_task().time - datetime.now()
-                ).total_seconds()
-                if remaining_time > 540:
-                    from arknights_mower.solvers.trust_rotation import (
-                        run_trust_rotation,
+            deadline, idle_started = dispatch_daily_tasks(
+                base_scheduler, now=datetime.now, server_time=get_server_time
+            )
+            if config.maintenance_recheck.is_set():
+                continue
+            if deadline is not None and deadline > datetime.now():
+                now = datetime.now()
+                kind, cutoff, _ = long_task_schedule(config.conf, now)
+                if kind == "garrison":
+                    idle_started = now
+                    from arknights_mower.solvers.garrison.runner import run_garrison
+
+                    run_garrison(base_scheduler)
+                elif kind in ("ra", "sf"):
+                    idle_started = now
+                    from arknights_mower.solvers.manual_tasks import (
+                        long_task_deadline,
+                        resume_dorm_releases,
                     )
 
-                    run_trust_rotation(
-                        base_scheduler.device,
-                        base_scheduler.recog,
-                        _next_scheduler_task().time,
-                    )
-                    if base_scheduler.daily_visit_friend < get_server_time().date():
-                        visit_day = (
-                            get_server_time().date()
-                            if config.conf.should_defer_clue_credit
-                            else None
-                        )
-                        if base_scheduler.visit_friend_plan_solver():
-                            base_scheduler.daily_visit_friend = (
-                                visit_day or get_server_time().date()
+                    available = long_task_deadline(base_scheduler, cutoff) - now
+                    if available >= timedelta(minutes=9):
+                        if kind == "ra":
+                            from arknights_mower.solvers.reclamation_algorithm import (
+                                ReclamationAlgorithm,
                             )
 
-                    if base_scheduler.daily_report < get_server_time().date():
-                        if base_scheduler.report_plan_solver():
-                            base_scheduler.daily_report = get_server_time().date()
-
-                    daily_skland_day = get_server_time().date()
-                    if (
-                        config.conf.skland_enable
-                        and base_scheduler.daily_skland < daily_skland_day
-                        and base_scheduler.daily_skland_attempt != daily_skland_day
-                        and enabled_sign_in_accounts()
-                    ):
-                        base_scheduler.skland_plan_solver()
-
-                    if (
-                        config.conf.check_mail_enable
-                        and base_scheduler.daily_mail < get_server_time().date()
-                    ):
-                        if base_scheduler.mail_plan_solver():
-                            base_scheduler.daily_mail = get_server_time().date()
-
-                    base_scheduler.event_sign_in_plan_solver()
-
-                    if config.conf.recruit_enable:
-                        base_scheduler.recruit_plan_solver()
-
-                    # 应该在MAA任务之后
-                    def _is_depotscan():
-                        path = get_path("@app/tmp/depotresult.csv")
-                        if os.path.exists(path):
-                            timestamp = _read_depot_scan_timestamp(path)
-                            if timestamp is not None:
-                                return timestamp
-                            logger.warning(
-                                f"{path} 没有有效仓库记录，重新初始化",
-                                extra={"log_group": "depot-recognition"},
-                            )
-                            创建csv()
-                            return (
-                                int(datetime.now().timestamp())
-                                - config.conf.maa_gap * 3600
-                            )
+                            solver_type = ReclamationAlgorithm
                         else:
-                            logger.info(
-                                f"{path} 不存在,新建一个存储仓库物品的csv",
-                                extra={"log_group": "depot-recognition"},
-                            )
-                            now_time = (
-                                int(datetime.now().timestamp())
-                                - config.conf.maa_gap * 3600
-                            )
-                            创建csv()
-                            创建json()
-                            return now_time
-
-                    if config.conf.maa_depot_enable:
-                        dt = int(datetime.now().timestamp()) - _is_depotscan()
-                        if dt >= config.conf.maa_gap * 3600:
-                            base_scheduler.仓库扫描()
-                        else:
-                            logger.info(
-                                f"仓库扫描未到时间，将在 {config.conf.maa_gap - dt // 3600}小时之内开始扫描",
-                                extra={"log_group": "depot-recognition"},
+                            from arknights_mower.solvers.secret_front import (
+                                SecretFront,
                             )
 
-                    from arknights_mower.utils.scheduler_task import (
-                        TaskTypes as _TaskTypes,
-                    )
-
-                    next_upgrade = base_scheduler.find_next_task(
-                        task_type=_TaskTypes.SKILL_UPGRADE
-                    )
-                    if next_upgrade is not None and next_upgrade.time <= datetime.now():
-                        logger.info(
-                            "仓库扫描后有专精任务待执行，立即运行后继续日常",
-                            extra={"log_group": "growth-planning"},
+                            solver_type = SecretFront
+                        base_scheduler.recog.update()
+                        base_scheduler.back_to_index()
+                        duration = (
+                            long_task_deadline(base_scheduler, cutoff) - datetime.now()
                         )
-                        base_scheduler.run()
-                        from arknights_mower.utils.scheduler_task import scheduling
+                        if duration > timedelta():
+                            try:
+                                solver_type(
+                                    base_scheduler.device, base_scheduler.recog
+                                ).run(duration)
+                            finally:
+                                resume_dorm_releases(base_scheduler)
 
-                        scheduling(
-                            base_scheduler.tasks,
-                            op_data=base_scheduler.op_data,
-                            recog=staffing_recognizer(base_scheduler),
-                        )
-                    if _next_scheduler_task() is not None:
-                        protect_priority_tasks(
-                            base_scheduler.tasks,
-                            op_data=getattr(base_scheduler, "op_data", None),
-                            recog=staffing_recognizer(base_scheduler),
-                        )
-                        remaining_time = (
-                            _next_scheduler_task().time - datetime.now()
-                        ).total_seconds()
-                    else:
-                        remaining_time = 0
-
-                    if remaining_time > 0 and config.conf.should_run_mower_stage_plan:
-                        base_scheduler.mower_plan_solver()
-
-                    if (
-                        find_next_task(
-                            base_scheduler.tasks, op_data=base_scheduler.op_data
-                        )
-                        is not None
-                    ):
-                        protect_priority_tasks(
-                            base_scheduler.tasks,
-                            op_data=getattr(base_scheduler, "op_data", None),
-                            recog=staffing_recognizer(base_scheduler),
-                        )
-                        remaining_time = (
-                            find_next_task(
-                                base_scheduler.tasks, op_data=base_scheduler.op_data
-                            ).time
-                            - datetime.now()
-                        ).total_seconds()
-                    else:
-                        remaining_time = 0
-
-                    idle_started = datetime.now()
-                    if remaining_time >= 540 and base_scheduler.has_maa_tasks():
-                        base_scheduler.maa_plan_solver(outer_idle_loop=True)
-                    elif (
-                        base_scheduler.tasks
-                        and base_scheduler.tasks[0].time > datetime.now()
-                    ):
-                        # 没有 MAA 任务时也必须在这里休息到下一个任务。否则主循环会
-                        # 立刻再次调用 run()，而 run() 每轮都会补一个「纠错」空任务，
-                        # 导致 mower 在基建全局视角反复空转（c9014796 修过的旧问题，
-                        # #884 重构把这处等待当成死代码删除后回归）。
-                        base_scheduler.rest_until_next_task()
-
-                if (
-                    find_next_task(base_scheduler.tasks, op_data=base_scheduler.op_data)
-                    is not None
-                ):
-                    protect_priority_tasks(
-                        base_scheduler.tasks,
-                        op_data=getattr(base_scheduler, "op_data", None),
-                        recog=staffing_recognizer(base_scheduler),
-                    )
-                    remaining_time = (
-                        find_next_task(
-                            base_scheduler.tasks, op_data=base_scheduler.op_data
-                        ).time
-                        - datetime.now()
-                    ).total_seconds()
+                if getattr(config.conf, "maa_rg_enable", 0):
+                    base_scheduler.rest_until_next_task(window_observed_at=idle_started)
                 else:
-                    remaining_time = 0
-
-                if remaining_time > 0:
-                    now = datetime.now()
-                    kind, cutoff, _ = long_task_schedule(config.conf, now)
-                    if kind == "garrison":
-                        idle_started = now
-                        from arknights_mower.solvers.garrison.runner import run_garrison
-
-                        run_garrison(base_scheduler)
-                    elif kind in ("ra", "sf"):
-                        idle_started = now
-                        from arknights_mower.solvers.manual_tasks import (
-                            long_task_deadline,
-                            resume_dorm_releases,
-                        )
-
-                        available = long_task_deadline(base_scheduler, cutoff) - now
-                        if available >= timedelta(minutes=9):
-                            if kind == "ra":
-                                from arknights_mower.solvers.reclamation_algorithm import (
-                                    ReclamationAlgorithm,
-                                )
-
-                                solver_type = ReclamationAlgorithm
-                            else:
-                                from arknights_mower.solvers.secret_front import (
-                                    SecretFront,
-                                )
-
-                                solver_type = SecretFront
-                            base_scheduler.recog.update()
-                            base_scheduler.back_to_index()
-                            duration = (
-                                long_task_deadline(base_scheduler, cutoff)
-                                - datetime.now()
-                            )
-                            if duration > timedelta():
-                                try:
-                                    solver_type(
-                                        base_scheduler.device, base_scheduler.recog
-                                    ).run(duration)
-                                finally:
-                                    resume_dorm_releases(base_scheduler)
-
-                    if getattr(config.conf, "maa_rg_enable", 0):
-                        base_scheduler.rest_until_next_task(
-                            window_observed_at=idle_started
-                        )
-                    else:
-                        base_scheduler.rest_until_next_task()
-                    task_failures = 0
-                    # A maintenance timer may have ended this sleep. Recheck the
-                    # announcement before dispatching another scheduler task.
-                    continue
+                    base_scheduler.rest_until_next_task()
+                task_failures = 0
+                # A maintenance timer may have ended this sleep. Recheck the
+                # announcement before dispatching another scheduler task.
+                continue
 
             from arknights_mower.solvers.manual_tasks import (
                 run_long_task_if_dorm_pending,

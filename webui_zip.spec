@@ -20,7 +20,15 @@ SPEC_DIR = Path(__file__).resolve().parent if "__file__" in globals() else Path.
 if str(SPEC_DIR) not in sys.path:
     sys.path.insert(0, str(SPEC_DIR))
 
-from build_assets import get_pyinstaller_common_datas, get_rapidocr_datas
+from build_assets import (
+    MODEL_HIDDEN_IMPORTS,
+    build_maa_bridge,
+    desktop_archives,
+    get_pyinstaller_common_datas,
+    get_rapidocr_datas,
+    verify_windows_maa_bridge,
+    windows_runtime_files,
+)
 
 block_cipher = None
 
@@ -55,7 +63,7 @@ site_packages = Path(rapidocr.__file__).resolve().parent.parent
 mower_a = Analysis(
     ["webview_ui.py"],
     pathex=[],
-    binaries=[],
+    binaries=[(build_maa_bridge(), ".")],
     datas=get_pyinstaller_common_datas()
     + [
         (
@@ -68,7 +76,7 @@ mower_a = Analysis(
     + get_rapidocr_datas()
     + tinify_add_data,
     hiddenimports=(
-        ["rapidocr.main", "quickjs", "_quickjs"]
+        [*MODEL_HIDDEN_IMPORTS, "rapidocr.main", "quickjs", "_quickjs"]
         + (["tinify"] if _tinify_installed else [])
         + collect_submodules("psutil")
         + [
@@ -93,6 +101,8 @@ mower_a = Analysis(
         "opencv_videoio_ffmpeg",
         "sympy",
         "mpmath",
+        "PIL.AvifImagePlugin",
+        "PIL._avif",
         "setuptools",
         "pkg_resources",
         "pygments",
@@ -110,23 +120,40 @@ mower_a = Analysis(
 )
 
 
-def modules_without_project_sources(analysis):
-    return [
-        entry
-        for entry in analysis.pure
-        if entry[0].partition(".")[0] != "arknights_mower"
-    ]
-
-
-mower_pyz = PYZ(
-    modules_without_project_sources(mower_a),
-    mower_a.zipped_data,
+manager_a = Analysis(
+    ["manager.py"],
+    pathex=[],
+    binaries=[],
+    datas=[],
+    hiddenimports=[],
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=[
+        "PIL.AvifImagePlugin",
+        "PIL._avif",
+        "setuptools",
+        "pkg_resources",
+        "sympy",
+        "mpmath",
+        "pygments",
+        "rich",
+        "fsspec",
+        "xlsxwriter",
+        "openpyxl",
+        "_pytest",
+        "pytest",
+    ],
+    win_no_prefer_redirects=False,
+    win_private_assemblies=False,
     cipher=block_cipher,
+    noarchive=False,
 )
 
+launch_archives, shared_modules = desktop_archives(mower_a, manager_a)
 
 mower_exe = EXE(
-    mower_pyz,
+    *launch_archives,
     mower_a.scripts,
     [],
     exclude_binaries=True,
@@ -146,42 +173,8 @@ mower_exe = EXE(
 )
 
 
-manager_a = Analysis(
-    ["manager.py"],
-    pathex=[],
-    binaries=[],
-    datas=[],
-    hiddenimports=[],
-    hookspath=[],
-    hooksconfig={},
-    runtime_hooks=[],
-    excludes=[
-        "setuptools",
-        "pkg_resources",
-        "sympy",
-        "mpmath",
-        "pygments",
-        "rich",
-        "fsspec",
-        "xlsxwriter",
-        "openpyxl",
-        "_pytest",
-        "pytest",
-    ],
-    win_no_prefer_redirects=False,
-    win_private_assemblies=False,
-    cipher=block_cipher,
-    noarchive=False,
-)
-
-manager_pyz = PYZ(
-    modules_without_project_sources(manager_a),
-    manager_a.zipped_data,
-    cipher=block_cipher,
-)
-
 manager_exe = EXE(
-    manager_pyz,
+    *launch_archives,
     manager_a.scripts,
     [],
     exclude_binaries=True,
@@ -203,20 +196,18 @@ manager_exe = EXE(
 
 coll = COLLECT(
     mower_exe,
-    mower_a.binaries,
-    mower_a.zipfiles,
-    mower_a.datas,
+    shared_modules,
+    windows_runtime_files(mower_a, manager_a),
     manager_exe,
-    manager_a.binaries,
-    manager_a.zipfiles,
-    manager_a.datas,
     strip=False,
     upx=True,
     # Keep Conda OpenSSL DLLs uncompressed because they are verified in place
     # instead of replaced after COLLECT.
-    upx_exclude=["libcrypto-3-x64.dll", "libssl-3-x64.dll"],
+    upx_exclude=["libcrypto-3-x64.dll", "libssl-3-x64.dll", "mower-bridge.exe"],
     name="mower",
 )
+
+verify_windows_maa_bridge(Path(coll.name) / "_internal" / "mower-bridge.exe")
 
 # Apply after COLLECT so UPX cannot rewrite CPython's signed DLLs.
 openssl_source = os.environ.get("MOWER_OPENSSL_SOURCE")

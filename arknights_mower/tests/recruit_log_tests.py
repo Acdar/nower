@@ -13,6 +13,13 @@ from arknights_mower.solvers import recruit
 from arknights_mower.utils.recognize import Recognizer, Scene
 
 LOGGER = "arknights_mower.utils.log"
+TAG_POSITIONS = {
+    "治疗": (560, 550),
+    "费用回复": (816, 550),
+    "输出": (1072, 550),
+    "远程位": (560, 660),
+    "近战位": (816, 660),
+}
 
 
 def recruit_records(caplog, minimum=logging.INFO):
@@ -40,6 +47,7 @@ def solver(caplog, monkeypatch):
     caplog.set_level(logging.DEBUG, logger=LOGGER)
     monkeypatch.setattr(recruit.config.conf, "mail_enable", False)
     monkeypatch.setattr(recruit.config.conf, "recruitment_permit", 5)
+    monkeypatch.setattr(recruit, "read_recruit_slot_remaining", Mock(return_value=1600))
     recog = Mock()
     recog.img = np.zeros((1080, 1920, 3), dtype=np.uint8)
     result = recruit.RecruitSolver(Mock(), recog)
@@ -52,6 +60,7 @@ def solver(caplog, monkeypatch):
     result.back = Mock()
     result.choose_time = Mock()
     result.wait_for_scene_stable = Mock(return_value=True)
+    result._save_manual_pending = Mock(return_value=True)
     return result
 
 
@@ -73,26 +82,30 @@ def prepare_selection(solver, tags, level=4):
     solver.get_recruit_time = Mock(side_effect=times.__getitem__)
 
 
+def recruiting_marker(name, **_):
+    return ((100, 100), (200, 200)) if name == "recruit/job_requirements" else None
+
+
 def show_recruiting_slot(solver):
     solver.scene.return_value = Scene.RECRUIT_MAIN
-    solver.find.side_effect = lambda name, **_: (
-        ((100, 100), (200, 200)) if name == "recruit/job_requirements" else None
-    )
+    solver.find.side_effect = recruiting_marker
     solver.recruit_index = 1
     solver.transition()
 
 
 def test_recognized_tags_hide_coordinates_without_changing_selection(solver, caplog):
-    tags = {"治疗": (560, 550), "费用回复": (816, 550)}
+    tags = TAG_POSITIONS.copy()
     solver.get_recruit_tag = Mock(return_value=tags)
     solver.recruit_tags = Mock()
 
     solver.transition()
 
-    assert user_lines(caplog) == ["1号招募位：识别标签：治疗、费用回复"]
+    assert user_lines(caplog) == [
+        "1号招募位：识别标签：治疗、费用回复、输出、远程位、近战位"
+    ]
     assert recruit_records(caplog)[0].log_recruitment == {
         "event": "tags",
-        "tags": ["治疗", "费用回复"],
+        "tags": list(tags),
         "rarity": None,
     }
     assert any(str(tags) in message for message in debug_lines(caplog))
@@ -116,6 +129,8 @@ def test_start_is_reported_once_after_confirmation(
 ):
     prepare_selection(solver, tags, level)
     solver.wait_for_scene_stable.return_value = stable
+    if stable:
+        solver.find.side_effect = recruiting_marker
 
     solver.transition()
 
@@ -144,6 +159,19 @@ def test_start_is_reported_once_after_confirmation(
     assert solver.recruit_index == 2
     assert solver.ticket_number == (9 if stable else 10)
     solver.tap_element.assert_called_once()
+
+
+def test_return_to_main_without_slot_confirmation_does_not_report_start(solver, caplog):
+    prepare_selection(solver, ["治疗"])
+    solver.wait_for_scene_stable.return_value = True
+    solver.scene.side_effect = [Scene.RECRUIT_TAGS] + [Scene.RECRUIT_MAIN] * 4
+    solver.sleep = Mock()
+
+    solver.transition()
+
+    assert user_lines(caplog) == []
+    assert solver.agent_choose[1]["choosed"] is False
+    assert solver.ticket_number == 10
 
 
 def test_pending_tag_click_does_not_report_recruitment_started(solver, caplog):
@@ -215,9 +243,10 @@ def test_recognized_slot_scopes_scenes_before_the_result_and_across_same_slot_ac
     )
     assert crop is not None
     solver.recog = Recognizer(Mock())
-    solver.recog._gray = np.zeros((1080, 1920), dtype=np.uint8)
-    solver.recog.gray[730:860, 750:1920] = crop
-    solver.get_recruit_tag = Mock(return_value={"治疗": (560, 550)})
+    frame = np.zeros((1080, 1920), dtype=np.uint8)
+    frame[730:860, 750:1920] = crop
+    solver._observe_refresh_stock = Mock()
+    solver.get_recruit_tag = Mock(return_value=TAG_POSITIONS.copy())
     solver.recruit_tags = Mock()
 
     def run_transition(scene, message, button=None):
@@ -226,7 +255,13 @@ def test_recognized_slot_scopes_scenes_before_the_result_and_across_same_slot_ac
             return scene
 
         solver.scene.side_effect = observe
-        solver.find.side_effect = lambda name, **_: position if name == button else None
+        if scene == Scene.RECRUIT_AGENT:
+            solver.recog._gray = frame
+            solver.find.side_effect = solver.recog.find
+        else:
+            solver.find.side_effect = lambda name, **_: (
+                position if name == button else None
+            )
         solver.transition()
 
     run_transition(Scene.RECRUIT_MAIN, "返回公招主界面", "recruit/begin_recruit")
@@ -234,7 +269,7 @@ def test_recognized_slot_scopes_scenes_before_the_result_and_across_same_slot_ac
     assert solver.recruit_index == 2
     run_transition(Scene.RECRUIT_MAIN, "返回后检查下一槽位", "recruit/recruit_done")
     run_transition(Scene.SKIP, "跳过开包动画")
-    run_transition(Scene.RECRUIT_AGENT, "开包干员展示", recruit.job_list[0])
+    run_transition(Scene.RECRUIT_AGENT, "开包干员展示")
     run_transition(Scene.RECRUIT_MAIN, "领取后检查原槽位", "recruit/begin_recruit")
     run_transition(Scene.RECRUIT_TAGS, "挑选2号位标签")
     solver.agent_choose[2] = choice(["治疗"])
@@ -261,7 +296,7 @@ def test_recognized_slot_scopes_scenes_before_the_result_and_across_same_slot_ac
         "2号招募位：招募获得：炎熔",
         "领取后检查原槽位",
         "挑选2号位标签",
-        "2号招募位：识别标签：治疗",
+        "2号招募位：识别标签：治疗、费用回复、输出、远程位、近战位",
         "2号招募位：开始招募，选择标签：治疗，时长：9小时",
     ):
         assert records[message].log_parent == second.log_parent
@@ -362,6 +397,8 @@ def test_obtained_result_is_reported_once_and_run_keeps_summary_private(
     solver.scene.return_value = Scene.RECRUIT_MAIN
     solver.check_current_focus = Mock()
     solver.add_recruit_param = Mock()
+    solver._prepare_actions = Mock()
+    solver._observe_refresh_stock = Mock()
     notify = Mock()
     template = Mock()
     template.render.return_value = "rendered summary"

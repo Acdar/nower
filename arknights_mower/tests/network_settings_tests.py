@@ -33,8 +33,10 @@ from arknights_mower.utils.maa_resource_update import (
 )
 from arknights_mower.utils.maa_update import (
     HTTPRangeReader,
+    MaaUpdateError,
     ReleaseAsset,
     download_asset,
+    extract_python_folder,
 )
 from arknights_mower.utils.software_update_worker import Worker
 from arknights_mower.views.network import network_bp
@@ -591,7 +593,9 @@ class LocalProxyIntegrationTests(ProxySettingsBase):
                 pass
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
@@ -688,10 +692,23 @@ class LocalProxyIntegrationTests(ProxySettingsBase):
         for sent in headers_seen:
             self.assertNotIn("token", {key.lower() for key in sent})
             self.assertNotIn("authorization", {key.lower() for key in sent})
-        with patch("requests.Session.head", side_effect=requests.Timeout):
+
+        head = Mock(side_effect=requests.Timeout)
+        download = view.request_download
+
+        def timeout(session, *args, **kwargs):
+            with patch.object(session, "head", head):
+                return download(session, *args, **kwargs)
+
+        with patch.object(view, "request_download", timeout):
             result = client.post("/network/test", headers=headers).get_json()
-        self.assertTrue(all(not item["ok"] for item in result["results"]))
-        self.assertTrue(all("超时" in item["message"] for item in result["results"]))
+        head.assert_called_once()
+        self.assertEqual(head.call_args.kwargs["timeout"], (10, 10))
+        self.assertTrue(result["ok"])
+        self.assertEqual(len(result["results"]), 1)
+        failure = result["results"][0]
+        self.assertIs(failure["ok"], False)
+        self.assertIn("超时", failure["message"])
 
     def test_connection_test_follows_redirects_without_requesting_body(self):
         from arknights_mower.views.network import _probe_connection
@@ -984,6 +1001,140 @@ class GithubTokenTests(ProxySettingsBase):
         self.assertEqual(seen[0].headers["Authorization"], "Bearer github_pat_test")
         self.assertNotIn("Authorization", seen[1].headers)
 
+    def test_maa_python_zip_uses_signed_get_ranges_with_token(self):
+        self.token_settings()
+        url = "https://github.com/owner/repo/releases/download/v1/win-arm64.zip"
+        cdn = "https://objects.githubusercontent.com/asset?signature=fixture"
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w") as archive:
+            archive.writestr("Python/asst/__init__.py", "VALUE = 1")
+            archive.writestr("resource/large.dat", bytes(1024 * 1024))
+        payload = data.getvalue()
+        seen = []
+
+        def send(request, **kwargs):
+            seen.append(request)
+            response = requests.Response()
+            response.request = request
+            response.url = request.url
+            response.raw = io.BytesIO()
+            if request.url == url:
+                response.status_code = 302
+                response.headers["Location"] = cdn
+            elif request.method == "HEAD":
+                response.status_code = 401
+            else:
+                self.assertEqual(request.url, cdn)
+                self.assertTrue(kwargs["stream"])
+                start, end = map(
+                    int, request.headers["Range"].removeprefix("bytes=").split("-")
+                )
+                body = payload[start : end + 1]
+                response.status_code = 206
+                response.headers["Content-Range"] = (
+                    f"bytes {start}-{end}/{len(payload)}"
+                )
+                response.headers["Content-Length"] = str(len(body))
+                response.raw = io.BytesIO(body)
+            return response
+
+        with requests.Session() as client:
+            client.trust_env = False
+            with patch.object(client.get_adapter(url), "send", side_effect=send):
+                downloaded = extract_python_folder(
+                    ReleaseAsset("win-arm64.zip", url, len(payload)),
+                    self.folder,
+                    client,
+                )
+        self.assertEqual(seen[0].headers["Authorization"], "Bearer github_pat_test")
+        self.assertEqual(seen[0].headers["Range"], "bytes=0-0")
+        for request in seen[1:]:
+            self.assertEqual(request.url, cdn)
+            self.assertEqual(request.method, "GET")
+            self.assertNotIn("Authorization", request.headers)
+        self.assertLess(downloaded, len(payload))
+        self.assertEqual(
+            (self.folder / "Python/asst/__init__.py").read_bytes(), b"VALUE = 1"
+        )
+        self.assertFalse((self.folder / "resource").exists())
+
+    def test_maa_zip_accepts_outer_whitespace_in_content_range(self):
+        self.token_settings()
+        url = "https://github.com/owner/repo/releases/download/v1/win-arm64.zip"
+        probe, block = requests.Response(), requests.Response()
+        for response, body in ((probe, b"a"), (block, b"abc")):
+            response.url = url
+            response.status_code = 206
+            response.raw = io.BytesIO(body)
+        probe.headers["Content-Range"] = " bytes 0-0/3\t"
+        block.headers["Content-Range"] = "\tbytes 0-2/3 "
+        client = Mock()
+        client.get.side_effect = [probe, block]
+        with HTTPRangeReader(url, client) as reader:
+            self.assertEqual(reader.length, 3)
+            self.assertEqual(reader.read(), b"abc")
+
+    def test_maa_zip_reports_redirect_limit_without_echoing_url(self):
+        self.token_settings()
+        response = requests.Response()
+        response.status_code = 302
+        response.url = "https://objects.githubusercontent.com/asset?signature=fixture"
+        client = Mock()
+        client.get.side_effect = requests.TooManyRedirects(
+            response.url, response=response
+        )
+        with self.assertRaises(MaaUpdateError) as caught:
+            HTTPRangeReader("https://github.com/owner/repo/file.zip", client)
+        self.assertIn("TooManyRedirects", str(caught.exception))
+        self.assertNotIn("302", str(caught.exception))
+        self.assertNotIn("signature", str(caught.exception))
+
+    def test_maa_zip_rejects_bad_probes_without_reading_body_or_echoing_url(self):
+        self.token_settings()
+        for status, content_range in (
+            (200, ""),
+            (206, "bytes 0-1/123"),
+            (206, "bytes 0-0/*"),
+            (206, "bytes 0-0/0"),
+            (401, ""),
+        ):
+            with self.subTest(status=status, content_range=content_range):
+                response = requests.Response()
+                response.url = (
+                    "https://objects.githubusercontent.com/asset?signature=fixture"
+                )
+                response.status_code = status
+                response.headers["Content-Range"] = content_range
+                response.raw = Mock()
+                client = Mock()
+                client.get.return_value = response
+                with self.assertRaises(MaaUpdateError) as caught:
+                    HTTPRangeReader("https://github.com/owner/repo/file.zip", client)
+                self.assertNotIn("signature", str(caught.exception))
+                if status == 401:
+                    self.assertIn("401", str(caught.exception))
+                response.raw.read.assert_not_called()
+                response.raw.stream.assert_not_called()
+                response.raw.close.assert_called_once()
+
+    def test_maa_zip_rejects_changed_total_before_reading_range(self):
+        self.token_settings()
+        url = "https://github.com/owner/repo/releases/download/v1/win-arm64.zip"
+        probe, block = requests.Response(), requests.Response()
+        for response in (probe, block):
+            response.url = url
+            response.status_code = 206
+            response.raw = Mock()
+        probe.headers["Content-Range"] = "bytes 0-0/10"
+        block.headers["Content-Range"] = "bytes 0-9/11"
+        client = Mock()
+        client.get.side_effect = [probe, block]
+        with HTTPRangeReader(url, client) as reader:
+            with self.assertRaisesRegex(MaaUpdateError, "大小"):
+                reader.read(1)
+        block.raw.stream.assert_not_called()
+        block.raw.close.assert_called_once()
+
     def test_setting_compatibility_clear_and_private_storage(self):
         self.token_settings()
         self.assertEqual(
@@ -1038,14 +1189,15 @@ class GithubTokenTests(ProxySettingsBase):
             self.assertEqual(result.stdout.strip(), expected)
 
     def test_routes_reject_tokens_before_read_save_or_network(self):
+        from arknights_mower.views import network as view
+
         app = Flask(__name__)
         app.token = "instance_token"
         app.register_blueprint(network_bp)
         client = app.test_client()
         with (
-            patch.object(network, "get_settings") as read,
-            patch.object(network, "save_settings") as save,
-            patch.object(requests, "get") as get,
+            patch.object(view, "network_settings", spec=network) as settings_api,
+            patch.object(view, "requests", spec=requests) as http,
         ):
             for credential in ({}, {"token": "wrong"}):
                 for method, path in (
@@ -1062,21 +1214,23 @@ class GithubTokenTests(ProxySettingsBase):
                         ).status_code,
                         403,
                     )
-            read.assert_not_called()
-            save.assert_not_called()
-            get.assert_not_called()
+            settings_api.get_settings.assert_not_called()
+            settings_api.get_effective_settings.assert_not_called()
+            settings_api.apply_http_proxy.assert_not_called()
+            settings_api.proxy_for_url.assert_not_called()
+            settings_api.save_settings.assert_not_called()
+            http.get.assert_not_called()
+            http.Session.assert_not_called()
         settings = self.token_settings()
         from unittest.mock import MagicMock
 
         response = MagicMock(status_code=401)
         response.__enter__.return_value = response
         with (
-            patch(
-                "arknights_mower.views.network._probe_connection",
-                return_value={"ok": True},
-            ),
-            patch.object(requests, "get", return_value=response) as get,
+            patch.object(view, "_probe_connection", return_value={"ok": True}),
+            patch.object(view, "requests", spec=requests) as http,
         ):
+            http.get.return_value = response
             tested = client.post(
                 "/network/test",
                 json={},
@@ -1086,7 +1240,8 @@ class GithubTokenTests(ProxySettingsBase):
         self.assertIn("无效", tested["results"][1]["message"])
         self.assertNotIn(settings["github_token"], str(tested["results"]))
         self.assertEqual(
-            get.call_args.kwargs["headers"]["Authorization"], "Bearer github_pat_test"
+            http.get.call_args.kwargs["headers"]["Authorization"],
+            "Bearer github_pat_test",
         )
 
     def test_real_software_check_uses_token(self):

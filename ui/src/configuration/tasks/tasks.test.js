@@ -184,7 +184,7 @@ describe('Skland sign-in editor', () => {
     expect(html.indexOf('data-skland-accounts')).toBeLessThan(html.indexOf('签到的游戏和区服'))
     expect(html).not.toContain('/settings/accounts')
     expect(html).toContain('example-account')
-    expect(html).toContain('title="签到：明日方舟 官服、B服"')
+    expect(html).toContain('data-tip="签到：明日方舟 官服、B服"')
     expect(html).toContain('终末地')
     expect(html).toContain('测试签到')
     expect(html).toContain('tmp/skland.csv')
@@ -221,7 +221,8 @@ describe('Skland sign-in editor', () => {
     const item = store.skland_info[0]
     const shownSelections = [...html.matchAll(/data-control="NCheckbox" data-checked="(\w+)"/g)]
     expect(shownSelections.map((match) => match[1])).toEqual(['false', 'false', 'false', 'false'])
-    expect(html).toContain('title="未选择区服，不会签到"')
+    expect(html).toContain('data-tip="未选择区服，不会签到"')
+    expect(html).toContain('aria-description="未选择区服，不会签到"')
     expect(item.sign_in_official).toBe(true)
 
     bindings().setServer(item, arknights, 'sign_in_bilibili', true)
@@ -336,6 +337,24 @@ describe('daily task editors', () => {
     expect(switchState(html, '领取赠送月卡奖励')).toBe('false')
   })
 
+  it('separates the six ticket purchases by store and floor', async () => {
+    const html = await render(RewardsTask, { maa_yellow_ticket_module_data_block: true })
+    expect(html).toContain('兑换会消耗对应的凭证')
+    expect(html).toContain('当月买空第一层后解锁')
+    expect(
+      [...html.matchAll(/data-control="NCheckbox" aria-label="([^"]+)" data-checked="(\w+)"/g)].map(
+        (match) => match.slice(1)
+      )
+    ).toEqual([
+      ['绿票 · 第一层兑换全部商品', 'false'],
+      ['绿票 · 第二层兑换寻访凭证', 'false'],
+      ['绿票 · 第二层兑换招聘许可', 'false'],
+      ['黄票兑换寻访凭证', 'false'],
+      ['黄票兑换模组数据块', 'true'],
+      ['红票兑换模组数据块', 'false']
+    ])
+  })
+
   it('stores the credit fight squad as a number', async () => {
     const { app, bindings } = createApp(CreditFightTask, { credit_fight: { squad: 2 } })
     const html = await renderToString(app)
@@ -349,7 +368,7 @@ describe('daily task editors', () => {
 describe('periodic task editors', () => {
   it('names the recruitment threshold in its description and shows manual-only options', async () => {
     let html = await render(RecruitTask, { recruitment_permit: 12, recruit_auto_5: 1 })
-    expect(html).toContain('公招券多于 12 张时才招募三星')
+    expect(html).toContain('招聘许可少于 12 张时跳过三星招募')
     expect(html).not.toContain('组合唯一时自动选择')
     html = await render(RecruitTask, { recruitment_permit: 12, recruit_auto_5: 2 })
     expect(html).toContain('组合唯一时自动选择')

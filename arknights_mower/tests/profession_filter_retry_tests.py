@@ -254,6 +254,22 @@ def test_unreadable_or_conflicting_state_never_authorizes_input(monkeypatch, but
     assert 2.5 <= round(panel.now, 6) <= 2.6
 
 
+def test_panel_retry_wait_starts_after_tap_returns(monkeypatch):
+    solver, panel = filter_solver(monkeypatch, opened=True, lost_taps=(1,))
+    panel.label = "ALL"
+
+    def slow_tap(position):
+        panel.tap(position)
+        panel.sleep(0.6)
+
+    solver.device.tap.side_effect = slow_tap
+    solver.profession_filter()
+
+    assert len(panel.panel_taps) == 2
+    # 设备输入耗时 0.6 秒，点击后等待 0.1 秒，随后才开始计时。
+    assert panel.panel_taps[1] >= 1.7
+
+
 def test_missing_feedback_restarts_stability_wait_before_retry(monkeypatch):
     solver, panel = filter_solver(monkeypatch, opened=True, lost_taps=(1,))
     panel.label = "ALL"
@@ -287,6 +303,139 @@ def test_stop_before_input_or_during_retry_prevents_further_input(
     assert panel.opened is opened
     assert len(panel.panel_taps) == (0 if stop_at == 0 else 1)
     assert all(tapped_at < stop_at for tapped_at in panel.panel_taps)
+
+
+def reset_solver(monkeypatch, *, accept_at=2):
+    solver, panel = filter_solver(monkeypatch, opened=True)
+    times = []
+
+    def tap(position):
+        assert position == (1918, 135)
+        times.append(panel.now)
+        if len(times) == accept_at:
+            panel.label = "ALL"
+
+    solver.device.tap.side_effect = tap
+    solver._profession_filter_buttons = lambda **kw: (("confirm_blue", 1609, 990),)
+    solver.get_color = lambda pos: (
+        0,
+        0,
+        255 if solver.profession_labels[(pos[1] - 135) // 110] == panel.label else 0,
+    )
+    return solver, panel, times
+
+
+@pytest.mark.parametrize("poll", [0.1, 0.5])
+def test_retry_all_after_a_lost_label_tap(monkeypatch, poll):
+    solver, panel, times = reset_solver(monkeypatch)
+    monkeypatch.setattr(config.conf, "selection_poll_interval", poll)
+    monkeypatch.setattr(config.conf, "selection_transition_timeout", 6.0)
+
+    solver.profession_filter("ALL")
+
+    assert panel.label == "ALL"
+    assert len(times) == 2
+    assert times[1] - times[0] >= max(1.0, 3 * poll)
+
+
+def test_retry_all_exhausts_original_observation_budget(monkeypatch):
+    solver, panel, times = reset_solver(monkeypatch, accept_at=None)
+    monkeypatch.setattr(config.conf, "selection_transition_timeout", 6.0)
+    poll, attempts = solver.selection_transition_timing()
+
+    with pytest.raises(AgentSelectionNotReady, match="职业筛选尚未生效"):
+        solver.profession_filter("ALL")
+
+    assert len(times) == 3
+    assert panel.now == pytest.approx(0.1 + (attempts - 1) * poll)
+
+
+@pytest.mark.parametrize("case", ["closed", "unknown", "moving", "conflict", "network"])
+def test_retry_all_needs_one_stationary_open_filter(monkeypatch, case):
+    solver, panel, times = reset_solver(monkeypatch, accept_at=None)
+    button = ("confirm_blue", 1609, 990)
+
+    def buttons(*, stationary_only=False):
+        if not stationary_only:
+            return (button,)
+        if case == "closed":
+            return (("confirm_blue", 1724, 990),)
+        if case == "moving":
+            return ()
+        return (button,)
+
+    solver._profession_filter_buttons = buttons
+    if case == "network":
+        solver.find = lambda name: name == "connecting"
+    if case in ("unknown", "conflict"):
+        solver.get_color = lambda pos: (
+            0,
+            0,
+            255 if case == "conflict" and pos[1] in (795, 905) else 0,
+        )
+    with pytest.raises(AgentSelectionNotReady, match="职业筛选尚未生效"):
+        solver.profession_filter("ALL")
+
+    assert times == [0]
+
+
+def test_transient_connection_restarts_all_retry_wait(monkeypatch):
+    solver, panel, times = reset_solver(monkeypatch)
+    solver.find = lambda name: name == "connecting" and 0.5 <= panel.now < 0.8
+
+    solver.profession_filter("ALL")
+
+    assert len(times) == 2
+    assert times[1] >= 1.8
+
+
+def test_different_highlight_restarts_stability_wait(monkeypatch):
+    solver, panel, times = reset_solver(monkeypatch)
+    color = solver.get_color
+
+    def change(position):
+        if 0.5 <= panel.now < 0.8:
+            panel.label = "CASTER"
+        elif panel.label == "CASTER":
+            panel.label = "MEDIC"
+        return color(position)
+
+    solver.get_color = change
+    solver.profession_filter("ALL")
+    assert len(times) == 2
+    assert times[1] >= 1.8
+
+
+def test_unacknowledged_single_profession_is_not_tapped_again(monkeypatch):
+    solver, panel, _ = reset_solver(monkeypatch)
+    panel.label = "ALL"
+    solver.device.tap.side_effect = None
+    with pytest.raises(AgentSelectionNotReady, match="职业筛选尚未生效"):
+        solver.profession_filter("MEDIC")
+    solver.device.tap.assert_called_once_with((1918, 795))
+
+
+def test_delayed_all_feedback_does_not_repeat_input(monkeypatch):
+    solver, panel, times = reset_solver(monkeypatch, accept_at=None)
+    color = solver.get_color
+
+    def delayed(position):
+        if panel.now >= 0.6:
+            panel.label = "ALL"
+        return color(position)
+
+    solver.get_color = delayed
+    solver.profession_filter("ALL")
+    assert times == [0]
+    assert panel.now == pytest.approx(0.6)
+
+
+def test_stop_during_all_reset_prevents_further_input(monkeypatch):
+    solver, panel, times = reset_solver(monkeypatch)
+    panel.stop_at = 0.8
+    with pytest.raises(MowerExit):
+        solver.profession_filter("ALL")
+    assert times == [0]
 
 
 def test_profession_filter_logs_at_debug(monkeypatch, caplog):

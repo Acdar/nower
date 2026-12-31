@@ -2828,7 +2828,7 @@ describe('running log output', () => {
     expect(bands[0].props['data-recruit-rarity']).toBeUndefined()
     expect(choices.map(text)).toEqual(['治疗＋费用回复', '资深干员', '高级资深干员'])
     expect(choices.map((entry) => entry.props['data-recruit-rarity'])).toEqual([4, 5, 6])
-    expect(choices.map((entry) => entry.props.title)).toEqual([
+    expect(choices.map((entry) => entry.props['data-tip'])).toEqual([
       '4星标签组合',
       '5星标签组合',
       '6星标签组合'
@@ -2961,7 +2961,8 @@ describe('running log output', () => {
     const groups = page.all().filter((entry) => hasClass(entry, 'log-recruit-tags'))
     expect(groups).toHaveLength(1)
     expect(groups[0].props['data-recruit-rarity']).toBe(rarity)
-    expect(groups[0].props.title).toBe(`${rarity}星标签组合`)
+    expect(groups[0].props['data-tip']).toBe(`${rarity}星标签组合`)
+    expect(groups[0].props['aria-description']).toBe(`${rarity}星标签组合`)
     expect(text(groups[0])).toBe('治疗、费用回复')
     expect(text(page.rows()[0])).toBe(source)
     expect(portraits(page.rows()[0])).toEqual([])
@@ -3111,9 +3112,9 @@ describe('running log output', () => {
         .filter((entry) => entry.props['data-operator-name'])
         .map((entry) => entry.props['data-operator-size'])
     ).toEqual([24, 24, 24, 24])
-    expect(page.all().find((entry) => hasClass(entry, 'log-forecast__header')).props.title).toBe(
-      '预计休息 72分0秒（记录时）'
-    )
+    expect(
+      page.all().find((entry) => hasClass(entry, 'log-forecast__header')).props['data-tip']
+    ).toBe('预计休息 72分0秒（记录时）')
     expect(visibleText(page.rows()[0])).not.toContain('纯文本回退')
     expect(visibleText(page.rows()[0])).toContain('预计激活的副表：夜班')
     expect(visibleText(page.rows()[0])).toContain('预计停用的副表：白班')
@@ -3254,6 +3255,29 @@ describe('running log output', () => {
     expect(page.rows()[3].props['data-log-source']).toBe(lines[3].text)
   })
 
+  it('精简日志分别展示手动检查、定时公招和跳过三星招募的依据', () => {
+    const messages = [
+      '手动检查1号公招位：正在招募，剩余 3:48:46',
+      '开始定时公开招募',
+      '2号招募位：识别标签：治疗',
+      '2号招募位：招募券34张，低于三星招募阈值40张，本次跳过'
+    ]
+    const lines = messages.map((message, index) => ({
+      id: index + 1,
+      text: `15:09:0${index} INFO ${message}`,
+      group: 'recruitment'
+    }))
+    const page = mount({ lines, concise: true })
+    expect(
+      page
+        .rows()
+        .filter((row) => !hasClass(row, 'log-line--source-only'))
+        .map(visibleText)
+    ).toEqual([expect.stringContaining(messages[0]), expect.stringContaining(messages[1])])
+    const summary = page.all().find((entry) => hasClass(entry, 'log-recruit-slot'))
+    expect(visibleText(summary)).toContain('2号公招位 · 招募券34张，低于三星阈值40张，跳过')
+  })
+
   it('summarizes explicit recruitment slots and folds only their routine observations', async () => {
     const parent = { type: 'recruitment-slot', id: 'slot-1', slot: 1 }
     const lines = [
@@ -3273,7 +3297,7 @@ describe('running log output', () => {
     const folded = () => page.rows().map((row) => Boolean(hasClass(row, 'log-line--source-only')))
 
     expect(visibleText(summary())).toContain('1号公招位 · 获得 克洛丝')
-    expect(visibleText(summary())).toContain(' · 招募券不足，跳过')
+    expect(visibleText(summary())).toContain(' · 招募券30张，低于三星阈值40张，跳过')
     expect(visibleText(summary())).not.toContain('芬')
     expect(folded()).toEqual([false, true, true, true, true, false, false, true, false])
     expect(page.rows().map((row) => row.props['data-log-source'])).toEqual(
@@ -3308,7 +3332,7 @@ describe('running log output', () => {
     const summaries = page.all().filter((entry) => hasClass(entry, 'log-recruit-slot'))
     expect(summaries.map(headingText)).toEqual(['1号公招位', '1号公招位', '2号公招位'])
     expect(summaries.map(visibleText)).toEqual([
-      expect.stringContaining('获得 克洛丝 · 招募券不足，跳过'),
+      expect.stringContaining('获得 克洛丝 · 招募券30张，低于三星阈值40张，跳过'),
       expect.stringContaining('获得 米格鲁 · 已开始招募'),
       expect.stringContaining('获得 芬')
     ])
@@ -4231,7 +4255,8 @@ describe('running log output', () => {
         all(heading).find((entry) => hasClass(entry, 'log-stamp'))
       )
       expect(stamps.map(text)).toEqual(['03:04:05', '07:08:09'])
-      expect(stamps[0].props.title).toBe('2026-11-05 03:04:05,120')
+      expect(stamps[0].props['data-tip']).toBe('2026-11-05 03:04:05,120')
+      expect(stamps[0].props['aria-description']).toBe('2026-11-05 03:04:05,120')
       expect(page.rows().map((entry) => entry.props['data-log-source'])).toEqual(
         lines.map((line) => line.text)
       )
@@ -4537,7 +4562,7 @@ describe('running log output', () => {
       page
         .all()
         .filter((entry) => hasClass(entry, 'log-stamp'))
-        .map((stamp) => stamp.props.title)
+        .map((stamp) => stamp.props['data-tip'])
     ).toEqual(['2026-10-31 16:05:10,879', '2026-10-31 16:05:11.123', '16:05:10', '16:05:12'])
   })
 
@@ -4640,9 +4665,9 @@ describe('running log output', () => {
       'INFO 贸易站 B101 巫恋 待命',
       'INFO 控制中枢 会客室 训练室 宿舍2 宿舍1（低优先级） room_9_9 unknown_room'
     ])
-    expect(room.props.title).toBe('room_1_1')
+    expect(room.props['data-tip']).toBe('room_1_1')
     expect(
-      page.all().find((element) => element.props['data-room-id'] === 'room_9_9').props.title
+      page.all().find((element) => element.props['data-room-id'] === 'room_9_9').props['data-tip']
     ).toBe('room_9_9')
 
     page.props.facilityPlan.room_1_1.name = '制造站'
@@ -4651,7 +4676,7 @@ describe('running log output', () => {
     expect(page.all().find((element) => element.props['data-room-id'] === 'room_1_1')).toBe(room)
     expect(text(initialRow)).toBe('INFO 制造站 B101 巫恋 待命')
     expect(room.props['data-room-id']).toBe('room_1_1')
-    expect(room.props.title).toBe('room_1_1')
+    expect(room.props['data-tip']).toBe('room_1_1')
     expect(lines).toEqual([
       'INFO room_1_1 巫恋 待命',
       'INFO central meeting train dormitory_2 dormitory_1_low room_9_9 unknown_room'
@@ -4688,7 +4713,7 @@ describe('running log output', () => {
       '  File "scheduler.py", line 72',
       '00:00:01跨日任务'
     ])
-    expect(page.all().find((element) => hasClass(element, 'log-stamp')).props.title).toBe(
+    expect(page.all().find((element) => hasClass(element, 'log-stamp')).props['data-tip']).toBe(
       '2026-10-30 23:59:58,120'
     )
     expect(

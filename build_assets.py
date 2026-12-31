@@ -2,9 +2,12 @@ import shutil
 import subprocess
 import sys
 from importlib.metadata import distribution
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 PROJECT_ROOT = Path(__file__).resolve().parent
+
+# NumPy 1.x model pickles import these compatibility modules by name at load time.
+MODEL_HIDDEN_IMPORTS = ["numpy.core.multiarray", "numpy.core.numeric"]
 
 
 def _require_path(relative_path: str) -> str:
@@ -115,3 +118,78 @@ def get_pyinstaller_common_datas():
         (_require_path("CHANGELOG.md"), "."),
         *[(src, dst) for src, dst in _collect_ui_dist_datas()],
     ]
+
+
+def desktop_archives(*analyses):
+    """Keep both launchers independent of each other, including in the update runner."""
+    from PyInstaller.building.api import PYZ
+
+    # OTA replaces mower.pyz in full when a single byte changes. Keep the
+    # top-level application modules alongside the other Mower sources.
+    sources = ("server", "webview_ui")
+    shared = PYZ(
+        [
+            entry
+            for analysis in analyses
+            for entry in analysis.pure
+            if entry[0].partition(".")[0] != "arknights_mower"
+            and entry[0] not in sources
+        ]
+    )
+    # The bootloader requires a PYZ entry. Redirect its reader before the
+    # bootstrap script supplied by the empty PYZ installs the import hooks.
+    select = ("mower_archive", _require_path("scripts/mower_archive.py"), "PYSOURCE")
+    files = [(f"{name}.py", _require_path(f"{name}.py"), "DATA") for name in sources]
+    return ([select], PYZ([])), [("mower.pyz", shared.name, "DATA"), *files]
+
+
+def windows_runtime_files(*analyses):
+    # The CPU Python binding includes its own ONNX runtime. Keep the provider
+    # DLL and the root copy of libiconv next to libzbar-64.dll.
+    excluded = {"onnxruntime/capi/onnxruntime.dll", "pyzbar/libiconv.dll"}
+    return [
+        entry
+        for analysis in analyses
+        for entries in (analysis.binaries, analysis.datas)
+        for entry in entries
+        if PureWindowsPath(entry[0]).as_posix().lower() not in excluded
+    ]
+
+
+def build_maa_bridge(directory=None):
+    """Build the single-command helper for the current desktop platform."""
+    directory = Path(directory or PROJECT_ROOT / "build")
+    directory.mkdir(parents=True, exist_ok=True)
+    windows = sys.platform == "win32"
+    output = directory / ("mower-bridge.exe" if windows else "mower-bridge")
+    source = PROJECT_ROOT / "scripts" / "maa_bridge_client.c"
+    compiler = (shutil.which("gcc") or shutil.which("clang")) if windows else "cc"
+    if not compiler:
+        raise RuntimeError("Building MowerBridge on Windows requires GCC or Clang.")
+    args = [compiler, "-O2", "-std=c11", str(source), "-o", str(output)]
+    if windows:
+        if Path(compiler).stem.lower() == "gcc":
+            args.append("-static-libgcc")
+        args.append("-lws2_32")
+    subprocess.run(args, check=True, timeout=60)
+    return str(output)
+
+
+def verify_windows_maa_bridge(executable):
+    """Check the collected helper without relying on the build host's PATH."""
+    import pefile
+
+    with pefile.PE(str(executable)) as pe:
+        imports = {
+            entry.dll.decode("ascii").lower()
+            for table in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT")
+            for entry in getattr(pe, table, ())
+        }
+    if not {"kernel32.dll", "ws2_32.dll"} <= imports:
+        raise RuntimeError(f"Missing Windows runtime imports in {executable}")
+    allowed = {"kernel32.dll", "ws2_32.dll", "msvcrt.dll", "ucrtbase.dll"}
+    unexpected = sorted(
+        name for name in imports - allowed if not name.startswith("api-ms-win-crt-")
+    )
+    if unexpected:
+        raise RuntimeError(f"Unexpected DLL dependencies in {executable}: {unexpected}")

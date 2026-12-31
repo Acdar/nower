@@ -76,13 +76,14 @@ jobs:
               - 'scripts/android-runtime.Dockerfile'
               - 'docker/{Dockerfile,gen_server_requirements.py}'
               - 'Dockerfile'
-              - 'scripts/{check_*,compile_requirements,inject_version,prepare_macos_adb,prune_opencv,bundled_linux_adb,package_android,build_android_runtime,smoke_android_runtime,android_runtime_archive,sync_android_release}.py'
+              - 'scripts/{check_*,compile_requirements,inject_version,prepare_macos_adb,prune_opencv,mower_archive,bundled_linux_adb,package_android,build_android_runtime,smoke_android_runtime,android_runtime_archive,sync_android_release}.py'
               - 'scripts/tests/**'
               - 'arknights_mower/tests/android*_tests.py'
               - '.github/{workflows,actions}/**'
             frontend:
               # Shared components and build inputs can affect update/drop flows.
               - 'ui/**'
+              - 'native/riic/**'
               - 'scripts/build_mood_runtime.mjs'
               - 'arknights_mower/data/mood/**'
               - 'arknights_mower/data/riic/operators.json'
@@ -123,8 +124,15 @@ jobs:
           node-version: "24"
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Prettier check
-        run: npx --yes prettier@latest --check "ui/**/*.js" "ui/**/*.vue"
+      - name: Install locked frontend checks
+        working-directory: ui
+        run: npm ci --ignore-scripts
+      - name: Oxfmt check
+        working-directory: ui
+        run: npm run format:check
+      - name: Oxlint and ESLint checks
+        working-directory: ui
+        run: npm run lint:check
 
   frontend:
     name: Frontend tests and build
@@ -133,7 +141,7 @@ jobs:
     # Manual runs and unavailable scope still run this check.
     if: ${{ !cancelled() && needs.changes.outputs.code != 'false' && needs.changes.outputs.frontend != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     defaults:
       run:
         working-directory: ui
@@ -148,10 +156,26 @@ jobs:
         run: npm ci
       - name: Verify shared mood calculation bundle
         run: node ../scripts/build_mood_runtime.mjs --check
+      - name: Install the income engine target
+        working-directory: native/riic
+        run: rustup target add wasm32-unknown-unknown
+      - name: Cache income engine dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: native/riic
+      - name: Check the income engine
+        working-directory: native/riic
+        run: |
+          cargo fmt --check
+          cargo test --locked --lib
       - name: Run frontend regressions
         run: npm test
       - name: Build production frontend
-        run: npm run build
+        env:
+          MOWER_RIIC_ENGINE: wasm
+        run: |
+          npm run build
+          node scripts/checkIncomeWasm.mjs
 
   actionlint:
     needs: changes
@@ -194,7 +218,7 @@ jobs:
       - run: |
           python3.12 -m venv venv
           ./venv/bin/pip install -r requirements.txt
-          ./venv/bin/pip install pytest setuptools wheel
+          ./venv/bin/pip install pytest pytest-xdist==3.9.0 setuptools wheel
           ./venv/bin/python -m pip check
           ./venv/bin/python scripts/prune_opencv.py
       - name: Compile all Python sources
@@ -220,6 +244,7 @@ jobs:
         env:
           BACKEND: ${{ needs.changes.outputs.backend }}
           NATIVE_UPDATE: ${{ needs.changes.outputs.update }}
+          PYTEST_WORKERS: ${{ needs.changes.outputs.backend == 'false' && '0' || '2' }}
         run: |
           mapfile -t tests < "${RUNNER_TEMP}/python-test-files.txt"
           readonly -a tests
@@ -229,6 +254,7 @@ jobs:
           status=0
           timeout --signal=TERM --kill-after=30s 20m \
             ./venv/bin/python3 -u -m pytest -q --durations=0 --durations-min=0.1 \
+            -n "$PYTEST_WORKERS" --dist loadfile --max-worker-restart=0 \
             --junitxml="${RUNNER_TEMP}/python-regressions.xml" \
             -o faulthandler_timeout=60 "${tests[@]}" \
             > "${RUNNER_TEMP}/python-regressions.log" 2>&1 || status=$?

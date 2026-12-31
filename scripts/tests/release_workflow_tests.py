@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from functools import partial
 from http.server import HTTPServer, SimpleHTTPRequestHandler
@@ -54,6 +55,30 @@ class CrossPlatformReleaseWorkflowTests(unittest.TestCase):
 
     def test_workflow_name_covers_release_types(self):
         self.assertEqual(self.workflow["name"], "Release & Prerelease")
+
+    def test_desktop_packages_load_recognition_models_before_upload(self):
+        for platform, step, launcher in (
+            ("windows", "Verify shared Windows project modules", "mower.exe"),
+            ("linux", "Smoke check package", "smoke/mower/mower"),
+            (
+                "macos",
+                "Smoke launch bundled entry points",
+                "mower.app/Contents/MacOS/mower",
+            ),
+        ):
+            with self.subTest(platform=platform):
+                job = self.jobs[f"build-{platform}"]
+                check = find_step(job, step)
+                self.assertLess(
+                    job["steps"].index(check),
+                    job["steps"].index(find_step(job, "Upload artifact")),
+                )
+                self.assertTrue(
+                    any(
+                        launcher in line and "--check-recognition-models" in line
+                        for line in check["run"].splitlines()
+                    )
+                )
 
     def test_android_packages_the_generated_release_changelog(self):
         job = self.jobs["build-android"]
@@ -400,6 +425,33 @@ class CrossPlatformReleaseWorkflowTests(unittest.TestCase):
         self.assertLess(pe_index, package_index)
         self.assertIn("--arch x64", job["steps"][pe_index]["run"])
 
+    def test_windows_zip_preserves_launcher_names_and_shared_archive(self):
+        step = find_step(self.jobs["build-windows"], "Package into zip")
+        source = step["run"].split("python - <<'PY'\n", 1)[1].rsplit("\nPY", 1)[0]
+        files = ["mower.exe", "多开管理器.exe", "_internal/mower.pyz"]
+        with tempfile.TemporaryDirectory() as directory:
+            dist = Path(directory) / "dist"
+            for name in files:
+                file = dist / "mower" / name
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(b"payload")
+            subprocess.run(
+                [sys.executable, "-c", source],
+                cwd=directory,
+                env={**os.environ, "VERSION": "1.0.0"},
+                check=True,
+            )
+            with zipfile.ZipFile(
+                dist / "arknights-mower_1.0.0_windows_x64.zip"
+            ) as archive:
+                self.assertCountEqual(
+                    archive.namelist(), ["mower/" + name for name in files]
+                )
+                for entry in archive.infolist():
+                    self.assertEqual(entry.compress_type, zipfile.ZIP_DEFLATED)
+                    self.assertEqual((entry.external_attr >> 16) & 0o777, 0o644)
+                    self.assertEqual(archive.read(entry), b"payload")
+
     def test_both_windows_desktop_executables_inherit_launcher_permissions(self):
         spec = ast.parse((REPO_ROOT / "webui_zip.spec").read_text("utf-8"))
         executables = {
@@ -567,6 +619,9 @@ class CrossPlatformReleaseWorkflowTests(unittest.TestCase):
         )
         smoke_run = smoke_step["run"]
         self.assertIn('cwd="dist"', smoke_run)
+        self.assertIn('f"./{executable}.app/Contents/MacOS/{executable}"', smoke_run)
+        self.assertIn("Contents/Info.plist", smoke_run)
+        self.assertIn('get("CFBundleExecutable") != executable', smoke_run)
         self.assertIn('smoke("manager", 30, require_ready=True)', smoke_run)
         self.assertIn('env["MOWER_SMOKE_READY_FILE"]', smoke_run)
         self.assertIn("not ready_file.is_file()", smoke_run)
@@ -576,13 +631,21 @@ class CrossPlatformReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("check_macos_app.py", verify_run)
         self.assertIn("${{ matrix.macho }}", verify_run)
         self.assertIn("dist/mower.app", verify_run)
+        self.assertIn("dist/manager.app", verify_run)
         self.assertNotIn("dist/mower/mower.app", verify_run)
         self.assertIn("config log screenshot tmp instances.json", verify_run)
 
         package_run = job["steps"][package]["run"]
-        self.assertIn('ditto dist/mower.app "${dmg_root}/mower.app"', package_run)
+        self.assertIn('apps="${dmg_root}/arknights_mower"', package_run)
+        self.assertIn('ditto dist/manager.app "${apps}/manager.app"', package_run)
+        self.assertIn('ditto dist/mower.app "${apps}/mower.app"', package_run)
         self.assertIn('ln -s /Applications "${dmg_root}/Applications"', package_run)
-        self.assertIn("hdiutil create", package_run)
+        self.assertIn(
+            'ln -s arknights_mower/mower.app "${dmg_root}/mower.app"', package_run
+        )
+        hide = package_run.index('chflags -h hidden "${work}/mount/mower.app"')
+        self.assertLess(package_run.index("hdiutil attach"), hide)
+        self.assertLess(hide, package_run.index("hdiutil convert"))
         self.assertIn("hdiutil verify", package_run)
 
         upload_path = job["steps"][upload]["with"]["path"]
@@ -608,6 +671,8 @@ class CrossPlatformReleaseWorkflowTests(unittest.TestCase):
             smoke_check,
             r'arm64\)\s+file smoke/mower/mower \| grep "aarch64" >/dev/null',
         )
+        self.assertIn("test -s smoke/mower/_internal/mower.pyz", smoke_check)
+        self.assertIn("smoke/mower/多开管理器 --repair-permissions --help", smoke_check)
         self.assertIn("smoke/mower/_internal/platform-tools/adb version", smoke_check)
         self.assertIn("check_ldd smoke/mower/_internal/platform-tools/adb", smoke_check)
         self.assertIn("ldd", smoke_check)

@@ -282,14 +282,52 @@ def read_recycling_materials(image):
 
 @lru_cache(maxsize=1)
 def recycling_model():
-    """Load the supplied calculator's probability and valuation snapshot."""
+    """Load the recycling pools, weights and scoring rules."""
     return json.loads(
         (Path(__rootdir__) / "data/recycling_model.json").read_text("utf-8")
     )
 
 
+@lru_cache(maxsize=1)
+def _material_rarities():
+    """Use the same bundled item catalog as the scheduling income calculation."""
+    catalog = json.loads(
+        (Path(__rootdir__) / "data/skill_data.json").read_text("utf-8")
+    )
+    return {item["name"]: item["rarity"] for item in catalog["items"].values()}
+
+
+def _extra_draw_rate(model, rarities):
+    """One extra draw follows each trip from zero points to the threshold."""
+    weights = {}
+    for item in model["ordinary"]:
+        rarity = rarities[item["name"]]
+        points = model["points_by_rarity"][str(rarity)]
+        weights[points] = weights.get(points, 0) + item["weight"]
+    total = sum(weights.values())
+    weights.pop(0, None)
+    scoring = sum(weights.values())
+    if not scoring:
+        return 0.0
+
+    @lru_cache(maxsize=None)
+    def draws_needed(remaining):
+        if remaining <= 0:
+            return 0.0
+        # Waiting for a positive gain takes total / scoring draws on average.
+        return (
+            total
+            + sum(
+                weight * draws_needed(remaining - points)
+                for points, weight in weights.items()
+            )
+        ) / scoring
+
+    return 1 / draws_needed(model["point_threshold"])
+
+
 def recycling_expectation(materials, unknown_collections=0, valuation=None):
-    """Compare equal material quantities using the calculator's long-run mixture."""
+    """Compare equal material quantities using the long-run draw mixture."""
     model = recycling_model()
     if valuation is None:
         from arknights_mower.utils.recycling_valuation import default_valuation
@@ -298,10 +336,8 @@ def recycling_expectation(materials, unknown_collections=0, valuation=None):
     ordinary, extra = model["ordinary"], model["extra"]
     normal_weight = sum(item["weight"] for item in ordinary)
     extra_weight = sum(item["weight"] for item in extra)
-    extra_rate = (
-        sum(item["weight"] * item["points"] / normal_weight for item in ordinary)
-        / model["point_threshold"]
-    )
+    rarities = _material_rarities()
+    extra_rate = _extra_draw_rate(model, rarities)
     valuations = valuation["prices"]
     normal_ev = sum(
         valuations[item["name"]] * item["weight"] / normal_weight for item in ordinary
@@ -316,7 +352,7 @@ def recycling_expectation(materials, unknown_collections=0, valuation=None):
         (extra, extra_weight, extra_rate),
     ):
         for item in pool:
-            rarity = item["rarity"]
+            rarity = rarities[item["name"]]
             probabilities[rarity] = probabilities.get(rarity, 0) + item[
                 "weight"
             ] / weight * rate / (1 + extra_rate)

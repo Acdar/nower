@@ -17,6 +17,7 @@ from socketserver import StreamRequestHandler, ThreadingTCPServer
 from unittest.mock import Mock, patch
 
 import httpx
+import httpx2
 import requests
 import socks
 from flask import Flask
@@ -91,7 +92,9 @@ class SocksProxyTests(ProxySettingsBase):
 
         server = ThreadingTCPServer(("127.0.0.1", 0), SocksHandler)
         server.daemon_threads = True
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        ).start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         return f"socks5h://127.0.0.1:{server.server_address[1]}", targets, requests_seen
@@ -153,17 +156,21 @@ class SocksProxyTests(ProxySettingsBase):
     def test_httpx_sync_and_async_use_environment_without_client_wrapping(self):
         proxy, targets, _ = self.start_socks()
         self.save(proxy)
-        with httpx.Client() as client:
-            self.assertEqual(
-                client.get("http://api.example.invalid/sync").content, b"fixture"
-            )
 
-        async def request():
-            async with httpx.AsyncClient() as client:
+        async def request(transport):
+            async with transport.AsyncClient() as client:
                 return (await client.get("http://api.example.invalid/async")).content
 
-        self.assertEqual(asyncio.run(request()), b"fixture")
-        self.assertEqual(targets, [(3, "api.example.invalid", 80)] * 2)
+        for transport in (httpx, httpx2):
+            with (
+                self.subTest(transport=transport.__name__),
+                transport.Client() as client,
+            ):
+                self.assertEqual(
+                    client.get("http://api.example.invalid/sync").content, b"fixture"
+                )
+                self.assertEqual(asyncio.run(request(transport)), b"fixture")
+        self.assertEqual(targets, [(3, "api.example.invalid", 80)] * 4)
 
     def test_release_worker_downloads_through_socks_and_verifies_digest(self):
         archive = io.BytesIO()

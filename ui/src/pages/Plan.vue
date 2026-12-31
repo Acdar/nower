@@ -15,7 +15,8 @@ import { swap } from '@/utils/common'
 import {
   OPERATOR_CONF_FIELDS,
   apply_operator_replace,
-  collect_plan_operators
+  collect_plan_operators,
+  operatorReplacementState
 } from '@/utils/plan_edit'
 import { createSaveCoordinator, drainConfigurationSaves } from '@/utils/configPersistence'
 
@@ -50,8 +51,7 @@ const {
   refresh_drained,
   ope_resting_priority,
   dorm_order,
-  operators,
-  plan
+  operators
 } = storeToRefs(plan_store)
 const free_blacklist = rescue
   ? storeToRefs(plan_store).rescue_free_blacklist
@@ -167,6 +167,7 @@ async function returnToSettings() {
 // Select menus teleport to body; consider the toolbar controls and the popup "inside".
 const sub_plan_dropdown_open = ref(false)
 let running_status_timer
+let disposed = false
 
 async function refreshRunningStatus() {
   try {
@@ -204,12 +205,13 @@ onMounted(async () => {
   if (rescue) {
     try {
       await Promise.all([load_plan(), plan_store.load_operators()])
+      if (disposed) return
       rescue_ready.value = true
     } catch (error) {
+      if (disposed) return
       message.error('救急排班加载失败：' + error.message)
-    } finally {
-      rescue_loading.value = false
     }
+    rescue_loading.value = false
   }
   void refreshRunningStatus()
   running_status_timer = setInterval(refreshRunningStatus, 5000)
@@ -217,6 +219,7 @@ onMounted(async () => {
   document.addEventListener('keydown', onSubPlanKeydown, true)
 })
 onUnmounted(() => {
+  disposed = true
   clearInterval(running_status_timer)
   document.removeEventListener('pointerdown', onSubPlanOutsidePointer, true)
   document.removeEventListener('keydown', onSubPlanKeydown, true)
@@ -478,28 +481,7 @@ async function validate_plan() {
   }
 }
 
-function replace_main_conf() {
-  return {
-    rest_in_full: rest_in_full.value,
-    exhaust_require: exhaust_require.value,
-    workaholic: workaholic.value,
-    resting_priority: resting_priority.value,
-    resting_priority_replacement: resting_priority_replacement.value,
-    free_room_exclusions: free_room_exclusions.value,
-    resting_standby: resting_standby.value,
-    refresh_trading: refresh_trading.value,
-    refresh_drained: refresh_drained.value,
-    free_blacklist: free_blacklist.value,
-    ope_resting_priority: ope_resting_priority.value,
-    operator_mood_limits: operator_mood_limits.value
-  }
-}
-
-const replace_plan_state = () => ({
-  main_plan: plan.value,
-  main_conf: replace_main_conf(),
-  backup_plans: backup_plans.value
-})
+const replace_plan_state = () => operatorReplacementState(plan_store, rescue ? null : config_store)
 
 // 被替换侧只列排班里出现过的干员（防选了个不在排班里的干员变 no-op）
 const replace_source_options = computed(() =>
@@ -510,7 +492,7 @@ const replace_source_options = computed(() =>
 const target_already_in_plan = computed(() => {
   const target = replace_target.value
   if (!target) return false
-  return collect_plan_operators(replace_plan_state()).includes(target)
+  return replace_source_options.value.some((option) => option.value === target)
 })
 
 function do_replace() {
@@ -727,7 +709,7 @@ function movePlanForward() {
         </n-button-group>
         <n-button-group class="mower-sub-plan-controls plan-sort-controls">
           <n-button
-            title="副表上移"
+            data-tip="副表上移"
             aria-label="副表上移"
             :disabled="edit_locked || sub_plan == 'main' || sub_plan == 0"
             @click="movePlanBackward"
@@ -737,7 +719,7 @@ function movePlanForward() {
             </template>
           </n-button>
           <n-button
-            title="副表下移"
+            data-tip="副表下移"
             aria-label="副表下移"
             :disabled="edit_locked || sub_plan == 'main' || sub_plan == backup_plans.length - 1"
             @click="movePlanForward"
@@ -766,7 +748,7 @@ function movePlanForward() {
           </n-button>
         </n-button-group>
         <n-button-group>
-          <n-button title="新建副表" :disabled="edit_locked" @click="create_sub_plan">
+          <n-button data-tip="新建副表" :disabled="edit_locked" @click="create_sub_plan">
             <template #icon>
               <n-icon :size="22"><plus-round /></n-icon>
             </template>
@@ -774,7 +756,7 @@ function movePlanForward() {
           </n-button>
           <n-button
             v-if="sub_plan == 'main'"
-            title="验证排班"
+            data-tip="验证排班"
             :loading="validating_plan"
             :disabled="validating_plan"
             @click="validate_plan"
@@ -786,7 +768,7 @@ function movePlanForward() {
           </n-button>
           <n-button
             v-else
-            title="编辑触发条件"
+            data-tip="编辑触发条件"
             :disabled="edit_locked"
             @click="show_trigger_editor = true"
           >
@@ -797,7 +779,7 @@ function movePlanForward() {
           </n-button>
           <n-button
             v-if="sub_plan == 'main'"
-            title="一键替换干员"
+            data-tip="一键替换干员"
             :disabled="edit_locked"
             @click="show_replace_dialog = true"
           >
@@ -806,14 +788,14 @@ function movePlanForward() {
             </template>
             一键替换干员
           </n-button>
-          <n-button v-else title="编辑任务" :disabled="edit_locked" @click="show_task = true">
+          <n-button v-else data-tip="编辑任务" :disabled="edit_locked" @click="show_task = true">
             <template #icon>
               <n-icon><add-task-round /></n-icon>
             </template>
             编辑任务
           </n-button>
           <n-button
-            title="删除此副表"
+            data-tip="删除此副表"
             :disabled="edit_locked || sub_plan == 'main'"
             @click="delete_sub_plan"
           >
@@ -838,7 +820,7 @@ function movePlanForward() {
         </component>
         <drop-down :select="export_json" :options="export_options">
           <n-button
-            title="导出图片"
+            data-tip="导出图片"
             @click="save"
             :loading="generating_image"
             :disabled="generating_image"
@@ -1176,7 +1158,9 @@ function movePlanForward() {
       :style="{ width: '560px' }"
     >
       <n-alert title="警告" type="warning">
-        该操作会一键替换主表+副表所有干员名字，不可逆，使用前最好复制现有排班表，以防出错
+        将替换主表、副表和副表分组条件中的干员。
+        <template v-if="!rescue">高级设置中的“替换组心情监视”和“宿舍隔离”也会同步替换。</template>
+        操作无法撤销，建议先导出排班。
       </n-alert>
       <div class="replace-flow">
         <div class="replace-side">
