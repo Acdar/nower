@@ -622,4 +622,47 @@ describe('LogConsoleView', () => {
       .descriptor.styles[0].content
     expect(style).toMatch(/\.timeline-scroll\s*\{[^}]*user-select:\s*text/u)
   })
+
+  it('avoids infinite GPU animations and double-blur filters on expanded console surfaces', () => {
+    const consoleStyle = parse(
+      readFileSync(new URL('./LogConsoleView.vue', import.meta.url), 'utf8')
+    ).descriptor.styles[0].content
+    const baseMapStyle = parse(readFileSync(new URL('./LogBaseMap.vue', import.meta.url), 'utf8'))
+      .descriptor.styles[0].content
+
+    expect(consoleStyle).not.toContain('nowPulse')
+    expect(consoleStyle).not.toMatch(/\.now-dot--live\s*\{[^}]*animation:/u)
+    expect(consoleStyle).not.toMatch(/\.timeline-scroll\s*\{[^}]*will-change:/u)
+    expect(consoleStyle).not.toMatch(/\.console-card\s*\{[^}]*backdrop-filter:/u)
+    expect(consoleStyle).not.toMatch(/\.console-right::before\s*\{[^}]*backdrop-filter:/u)
+    expect(consoleStyle).not.toMatch(/\.console-back-btn\s*\{[^}]*backdrop-filter:/u)
+    expect(baseMapStyle).not.toMatch(/\.base-map\s*\{[^}]*backdrop-filter:/u)
+  })
+
+  it('ticks every second in cruise mode and slows to 15s when console is expanded', async () => {
+    vi.setSystemTime(new Date(2026, 11, 10, 10, 0, 0))
+    const { state, findByClass } = mountConsole({ expanded: false })
+
+    expect(textContent(findByClass('cruise-server-seconds'))).toBe(':00')
+    await vi.advanceTimersByTimeAsync(1000)
+    await nextTick()
+    expect(textContent(findByClass('cruise-server-seconds'))).toBe(':01')
+
+    const spy = vi.spyOn(globalThis, 'setInterval')
+    state.expanded = true
+    await nextTick()
+    expect(spy).toHaveBeenLastCalledWith(expect.any(Function), 15000)
+
+    await vi.advanceTimersByTimeAsync(3000)
+    await nextTick()
+    state.expanded = false
+    await nextTick()
+    expect(spy).toHaveBeenLastCalledWith(expect.any(Function), 1000)
+    expect(textContent(findByClass('cruise-server-seconds'))).toBe(':04')
+
+    await vi.advanceTimersByTimeAsync(1000)
+    await nextTick()
+    expect(textContent(findByClass('cruise-server-seconds'))).toBe(':05')
+    spy.mockRestore()
+  })
 })

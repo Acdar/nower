@@ -823,11 +823,13 @@ const screenshotPreview = createScreenshotPreview({
 
 function updateScreenshotPreview() {
   if (!sc_preview.value || document.hidden) screenshotPreview.stop()
-  else if (windowMinimized.value) screenshotPreview.pause()
-  else screenshotPreview.start()
+  else if (windowMinimized.value || (is_modern_log.value && !console_expanded.value)) {
+    screenshotPreview.pause()
+  } else screenshotPreview.start()
 }
 
 watch(windowMinimized, updateScreenshotPreview)
+watch([is_modern_log, console_expanded], updateScreenshotPreview)
 
 watch(
   sc_preview,

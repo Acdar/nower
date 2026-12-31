@@ -81,16 +81,38 @@ const nowMs = ref(Date.now())
 let ticker = null
 let scrollRafId = null
 
-onMounted(() => {
+function restartTicker() {
+  if (ticker) {
+    clearInterval(ticker)
+    ticker = null
+  }
+  const interval = props.expanded ? 15000 : 1000
   ticker = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return
     nowMs.value = Date.now()
-  }, 1000)
+  }, interval)
+}
+
+function handleVisibilityChange() {
+  if (typeof document !== 'undefined' && !document.hidden) {
+    nowMs.value = Date.now()
+  }
+}
+
+onMounted(() => {
+  restartTicker()
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 })
 
 onUnmounted(() => {
   if (ticker) {
     clearInterval(ticker)
     ticker = null
+  }
+  if (typeof document !== 'undefined') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
   }
   if (scrollRafId !== null && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(scrollRafId)
@@ -120,6 +142,8 @@ watch(
 watch(
   () => props.expanded,
   (open) => {
+    nowMs.value = Date.now()
+    restartTicker()
     if (open) {
       dailyPopoverOpen.value = false
       subplanPopoverOpen.value = false
@@ -218,18 +242,20 @@ const consoleLogEntries = computed(() => {
   })
 })
 
-const futureTasks = computed(() =>
-  buildConsoleFutureTasks(structuredTaskRows.value, {
+const futureTasks = computed(() => {
+  if (!props.expanded) return []
+  return buildConsoleFutureTasks(structuredTaskRows.value, {
     facilityPlan: props.plan,
     selectedRoom: props.selectedRoom,
     searchQuery: searchQuery.value,
-    nowMs: nowMs.value
+    nowMs: baseMapClockMs.value
   })
-)
+})
 
-const nextTaskSummary = computed(() =>
-  nextScheduledSummary(structuredTaskRows.value, props.plan, nowMs.value)
-)
+const nextTaskSummary = computed(() => {
+  if (props.expanded) return null
+  return nextScheduledSummary(structuredTaskRows.value, props.plan, nowMs.value)
+})
 
 const latestNotableLog = computed(() => {
   if (!props.expanded) return findLatestNotableLog(props.logLines)
@@ -1339,7 +1365,7 @@ watch(
   padding: 3px 11px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--mower-surface, #fff) 68%, transparent);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 70%, transparent);
   font-size: 11.5px;
   font-weight: 600;
@@ -1375,7 +1401,7 @@ watch(
   padding: 3px 12px;
   border-radius: 999px;
   background: color-mix(in srgb, var(--mower-surface, #fff) 72%, transparent);
-  backdrop-filter: blur(12px);
+  backdrop-filter: blur(8px);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 70%, transparent);
   font-size: 12px;
   font-weight: 600;
@@ -1428,7 +1454,7 @@ watch(
   border-radius: 999px;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   background: color-mix(in srgb, var(--mower-surface, #fff) 76%, transparent);
-  backdrop-filter: blur(16px) saturate(1.1);
+  backdrop-filter: blur(8px);
   color: var(--mower-text);
   font: inherit;
   font-size: 12.5px;
@@ -1514,7 +1540,7 @@ watch(
   border-radius: 16px;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 78%, transparent);
   background: color-mix(in srgb, var(--mower-surface, #fff) 78%, transparent);
-  backdrop-filter: blur(20px) saturate(1.15);
+  backdrop-filter: blur(10px);
   box-shadow: var(--mower-shadow-2, 0 8px 24px rgba(0, 0, 0, 0.12));
 }
 
@@ -1727,8 +1753,7 @@ watch(
   padding: 4px 10px;
   border-radius: 9px;
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 78%, transparent);
-  backdrop-filter: blur(16px);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 86%, transparent);
   color: var(--mower-text);
   font: inherit;
   font-size: 12.5px;
@@ -1822,8 +1847,7 @@ watch(
   gap: 8px;
   padding: 12px 14px;
   border-radius: var(--mower-radius-lg, 14px);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
-  backdrop-filter: blur(18px) saturate(1.1);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 82%, transparent);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   box-shadow: var(--mower-shadow-1);
 }
@@ -1918,8 +1942,7 @@ watch(
   inset: 0;
   z-index: -1;
   border-radius: inherit;
-  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
-  backdrop-filter: blur(18px) saturate(1.1);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 82%, transparent);
   pointer-events: none;
 }
 
@@ -2064,7 +2087,6 @@ watch(
   overflow-y: auto;
   overflow-anchor: none;
   contain: layout style;
-  will-change: scroll-position;
   display: flex;
   flex-direction: column;
   gap: 0;
@@ -2476,18 +2498,6 @@ watch(
 }
 
 /* NOW 分界线 */
-@keyframes nowPulse {
-  0%,
-  100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.84);
-  }
-}
-
 .timeline-now-divider {
   position: relative;
   display: flex;
@@ -2510,7 +2520,7 @@ watch(
 
 .now-dot--live {
   background: var(--mower-primary, #8b2942);
-  animation: nowPulse 1.8s ease-in-out infinite;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mower-primary, #8b2942) 22%, transparent);
 }
 
 .now-pill {

@@ -224,8 +224,7 @@ function selectRoom(roomId) {
   gap: 10px;
   padding: 10px 12px;
   border-radius: var(--mower-radius-lg, 14px);
-  background: color-mix(in srgb, var(--mower-surface, #fff) 64%, transparent);
-  backdrop-filter: blur(18px) saturate(1.1);
+  background: color-mix(in srgb, var(--mower-surface, #fff) 82%, transparent);
   border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 75%, transparent);
   box-shadow: var(--mower-shadow-1, 0 2px 10px rgba(0, 0, 0, 0.06));
 }

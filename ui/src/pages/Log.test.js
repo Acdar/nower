@@ -4782,4 +4782,31 @@ describe('log page', () => {
     onUnmounted.mock.lastCall[0]()
     expect(windowTarget.removeEventListener).toHaveBeenCalled()
   })
+
+  it('pauses screenshot preview polling while modern mode is collapsed to cruise view', async () => {
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    Object.assign(state.mower.refs, {
+      status_ready: ref(true),
+      log_history_ready: ref(true),
+      running: ref(true)
+    })
+
+    mountWorkspace()
+    onMounted.mock.lastCall[0]()
+    await nextTick()
+    expect(state.preview.pause).toHaveBeenCalled()
+    expect(state.preview.start).not.toHaveBeenCalled()
+
+    state.preview.pause.mockClear()
+    app._instance.setupState.console_expanded = true
+    await nextTick()
+    expect(state.preview.start).toHaveBeenCalledOnce()
+
+    app._instance.setupState.console_expanded = false
+    await nextTick()
+    expect(state.preview.pause).toHaveBeenCalledOnce()
+
+    onUnmounted.mock.lastCall[0]()
+  })
 })
