@@ -825,6 +825,11 @@ class RecruitSolver(SceneGraphSolver):
                     self._skip_tag_page()
                 return
             self.ticket_number = self.get_ticket_number()
+            if self.ticket_number == 0:
+                self._record("record_decision", self.recruit_index, "no_permit")
+                self._manual_no_permit(self.recruit_index)
+                self._skip_tag_page()
+                return
 
             if self.recruit_index not in self.tags.keys() or self.refresh:
                 self._tag_observations = None
@@ -898,41 +903,6 @@ class RecruitSolver(SceneGraphSolver):
                         self.refresh = True
                         return
 
-                choose = self.agent_choose[self.recruit_index]["tags"]
-                tags = self.tags[self.recruit_index]
-                logger.debug("%s号招募位：待选标签：%s", self.recruit_index, choose)
-
-                # 如果标签列表为空（保持不选），使用默认招募时间 9:00，继续时间选择逻辑
-                if not choose:
-                    if self.ticket_number == 0:
-                        self._record("record_decision", self.recruit_index, "no_permit")
-                        self._manual_no_permit(self.recruit_index)
-                        self._skip_tag_page()
-                        return
-                    logger.info("无需选择标签，使用默认招募时间 9:00（随机三星）")
-                    # 不直接开始招募，继续执行后续的时间选择逻辑
-                else:
-                    # Process tag selection when tags are present
-                    tag_all_choose = True
-                    for x in choose:
-                        h, w, _ = tag_template[x].shape
-                        tag_img = cropimg(
-                            self.recog.img, [tags[x], va(tags[x], (w, h))]
-                        )
-
-                        if self.tag_not_choosed(tag_img):
-                            tag_all_choose = False
-                            self.tap(tags[x])
-
-                    if tag_all_choose is False:
-                        return
-
-                if self.ticket_number == 0:
-                    self._record("record_decision", self.recruit_index, "no_permit")
-                    self._manual_no_permit(self.recruit_index)
-                    self._skip_tag_page()
-                    return
-
                 recruit_result_level = choice["level"]
                 recruit_time_choose = choice.get(
                     "minutes", 230 if recruit_result_level == 1 else 540
@@ -953,6 +923,30 @@ class RecruitSolver(SceneGraphSolver):
                     )
                     self._skip_tag_page()
                     return
+
+                choose = self.agent_choose[self.recruit_index]["tags"]
+                tags = self.tags[self.recruit_index]
+                logger.debug("%s号招募位：待选标签：%s", self.recruit_index, choose)
+
+                # 如果标签列表为空（保持不选），使用默认招募时间 9:00，继续时间选择逻辑
+                if not choose:
+                    logger.debug("无需选择标签，使用默认招募时间 9:00（随机三星）")
+                    # 不直接开始招募，继续执行后续的时间选择逻辑
+                else:
+                    # Process tag selection when tags are present
+                    tag_all_choose = True
+                    for x in choose:
+                        h, w, _ = tag_template[x].shape
+                        tag_img = cropimg(
+                            self.recog.img, [tags[x], va(tags[x], (w, h))]
+                        )
+
+                        if self.tag_not_choosed(tag_img):
+                            tag_all_choose = False
+                            self.tap(tags[x])
+
+                    if tag_all_choose is False:
+                        return
 
                 recruit_time = divmod(recruit_time_choose, 60)
 
@@ -1338,9 +1332,7 @@ class RecruitSolver(SceneGraphSolver):
         candidate_tags = (
             list(recruit_cal_result[-1]["tag"]) if recruit_cal_result else []
         )
-        available_tags = [
-            t for t in candidate_tags if t in self.tags.get(self.recruit_index, {})
-        ]
+        available_tags = [t for t in candidate_tags if t in tags]
         if available_tags:
             chosen_tag = random.choice(available_tags)
             chosen_tags = [chosen_tag]

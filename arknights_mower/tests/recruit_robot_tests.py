@@ -309,6 +309,15 @@ def test_transition_selects_tags_sets_350_and_ignores_permit_floor(
     solver.wait_for_scene_stable = Mock(return_value=True)
 
     solver.transition()
+    if not tickets:
+        assert selected == set()
+        assert solver.agent_choose == {}
+        solver.find.assert_not_called()
+        assert solver.recruit_index == 2
+        solver._record_start_if_visible.assert_not_called()
+        solver.tap_element.assert_not_called()
+        solver.back.assert_called_once_with()
+        return
     assert solver.agent_choose[1]["level"] == 1
     for _ in range(5 if tickets else 2):
         if solver.recruit_index > 1:

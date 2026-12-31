@@ -231,6 +231,41 @@ def test_three_star_permit_threshold_reports_why_slot_is_skipped(
     solver.get_recruit_time.assert_not_called()
 
 
+def test_tag_page_with_no_permits_skips_without_reading_or_selecting_tags(solver):
+    prepare_selection(solver, ["输出"], level=4)
+    solver.get_ticket_number.return_value = 0
+    solver.get_recruit_tag = Mock()
+    solver.tag_not_choosed.return_value = True
+
+    solver.transition()
+
+    assert solver.recruit_index == 2
+    assert solver.ticket_number == 0
+    solver.get_recruit_tag.assert_not_called()
+    solver.tap.assert_not_called()
+    solver.tap_element.assert_not_called()
+    solver.back.assert_called_once_with()
+
+
+def test_three_star_permit_threshold_skips_before_selecting_tags(
+    solver, caplog, monkeypatch
+):
+    prepare_selection(solver, ["输出"], level=3)
+    solver.get_ticket_number.return_value = 3
+    solver.tag_not_choosed.return_value = True
+    monkeypatch.setattr(recruit.config.conf, "recruitment_permit", 5)
+
+    solver.transition()
+
+    assert user_lines(caplog) == ["1号招募位：招募券3张，低于三星招募阈值5张，本次跳过"]
+    assert solver.recruit_index == 2
+    assert solver.ticket_number == 3
+    solver.tap.assert_not_called()
+    solver.tap_element.assert_not_called()
+    solver.get_recruit_time.assert_not_called()
+    solver.back.assert_called_once_with()
+
+
 def test_recognized_slot_scopes_scenes_before_the_result_and_across_same_slot_actions(
     solver, caplog
 ):
