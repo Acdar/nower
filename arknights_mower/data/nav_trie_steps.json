@@ -225,23 +225,10 @@
       ]
     },
     "AP-5": {
-      "updated_at": "2026-12-27T11:08:32",
+      "updated_at": "2027-01-01T03:53:39",
       "stage_type": "DAILY",
       "success": true,
       "steps": [
-        {
-          "action": "swipe",
-          "payload": {
-            "start": [
-              1400,
-              540
-            ],
-            "vector": [
-              -800,
-              0
-            ]
-          }
-        },
         {
           "action": "swipe",
           "payload": {
@@ -1006,24 +993,11 @@
       ]
     },
     "AP-*": {
-      "updated_at": "2026-12-27T11:08:32",
+      "updated_at": "2027-01-01T03:53:39",
       "stage_type": "DAILY",
       "source_stage": "AP-5",
       "success": true,
       "steps": [
-        {
-          "action": "swipe",
-          "payload": {
-            "start": [
-              1400,
-              540
-            ],
-            "vector": [
-              -800,
-              0
-            ]
-          }
-        },
         {
           "action": "swipe",
           "payload": {
