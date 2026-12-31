@@ -4995,4 +4995,25 @@ describe('log page', () => {
 
     onUnmounted.mock.lastCall[0]()
   })
+
+  it('uses a slower screenshot polling interval in modern mode and exposes pre-blurred background style', async () => {
+    const gui = useGuiStore()
+    gui.runningLogMode = 'modern'
+    const { find } = mountWorkspace()
+
+    expect(typeof state.previewOptions.interval).toBe('function')
+    expect(state.previewOptions.interval()).toBe(2000)
+
+    gui.runningLogMode = 'classic'
+    await nextTick()
+    expect(state.previewOptions.interval()).toBe(1000)
+
+    gui.runningLogMode = 'modern'
+    const background = useLogBackgroundStore()
+    background.blurredUrl = 'blob:bg-blurred'
+    await nextTick()
+    const layer = find((target) => target.props.class?.split(' ').includes('log-bg'))
+    expect(layer.props.class.split(' ')).toContain('log-bg--blurred-ready')
+    expect(layer.props.style['--log-bg-blurred']).toBe("url('blob:bg-blurred')")
+  })
 })

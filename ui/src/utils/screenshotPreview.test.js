@@ -269,4 +269,26 @@ describe('memory screenshot preview', () => {
     await vi.advanceTimersByTimeAsync(1000)
     expect(fetchSnapshot.mock.calls[2][0].headers).toEqual({})
   })
+
+  it('supports a dynamic polling interval function', async () => {
+    let delay = 2000
+    preview = createScreenshotPreview({
+      fetchSnapshot,
+      onChange,
+      interval: () => delay
+    })
+    fetchSnapshot.mockResolvedValue({ status: 304, headers: {} })
+    preview.start()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetchSnapshot).toHaveBeenCalledTimes(1)
+    delay = 1000
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetchSnapshot).toHaveBeenCalledTimes(2)
+
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(fetchSnapshot).toHaveBeenCalledTimes(3)
+  })
 })

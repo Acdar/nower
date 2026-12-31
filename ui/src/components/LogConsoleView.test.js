@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { parse } from '@vue/compiler-sfc'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { compile, createRenderer, h, nextTick, reactive } from 'vue'
+import { compile, createRenderer, h, nextTick, reactive, watch } from 'vue'
 import LogBaseMap from './LogBaseMap.vue'
 import LogConsoleView from './LogConsoleView.vue'
 
@@ -34,7 +34,9 @@ const baseMapTemplate = parse(readFileSync(new URL('./LogBaseMap.vue', import.me
   .descriptor.template.content
 const consoleTemplate = parse(
   readFileSync(new URL('./LogConsoleView.vue', import.meta.url), 'utf8')
-).descriptor.template.content
+)
+  .descriptor.template.content.replace(/<Transition\b[^>]*>/gu, '')
+  .replace(/<\/Transition>/gu, '')
 
 function createNode(tag = 'root') {
   return {
@@ -45,6 +47,7 @@ function createNode(tag = 'root') {
     parent: null,
     style: {},
     value: '',
+    classList: { add() {}, remove() {}, contains: () => false },
     addEventListener: () => {},
     removeEventListener: () => {}
   }
@@ -161,24 +164,23 @@ describe('LogConsoleView', () => {
       ...initialProps
     })
 
+    const ConsoleComponent = {
+      ...LogConsoleView,
+      ssrRender: undefined,
+      render: compile(consoleTemplate, { hoistStatic: false }),
+      setup: (props, ctx) => ({ ...LogConsoleView.setup(props, ctx) })
+    }
+
     app = renderer.createApp({
       setup: () => () =>
-        h(
-          {
-            ...LogConsoleView,
-            ssrRender: undefined,
-            render: compile(consoleTemplate, { hoistStatic: false }),
-            setup: (props, ctx) => ({ ...LogConsoleView.setup(props, ctx) })
-          },
-          {
-            ...state,
-            'onUpdate:expanded': (v) => (state.expanded = v),
-            'onUpdate:activeTab': (v) => (state.activeTab = v),
-            'onUpdate:selectedRoom': (v) => (state.selectedRoom = v),
-            'onUpdate:noiseReduction': (v) => (state.noiseReduction = v),
-            'onUpdate:popoverOpen': () => {}
-          }
-        )
+        h(ConsoleComponent, {
+          ...state,
+          'onUpdate:expanded': (v) => (state.expanded = v),
+          'onUpdate:activeTab': (v) => (state.activeTab = v),
+          'onUpdate:selectedRoom': (v) => (state.selectedRoom = v),
+          'onUpdate:noiseReduction': (v) => (state.noiseReduction = v),
+          'onUpdate:popoverOpen': () => {}
+        })
     })
 
     app.component('n-icon', {
@@ -203,11 +205,19 @@ describe('LogConsoleView', () => {
     app.component('SparklesIcon', { setup: () => () => h('span') })
     app.component('TimeIcon', { setup: () => () => h('span') })
     app.component('ChevronDownIcon', { setup: () => () => h('span') })
+    const baseMapRoomsHistory = []
     app.component('LogBaseMap', {
       ...LogBaseMap,
       ssrRender: undefined,
       render: compile(baseMapTemplate, { hoistStatic: false }),
-      setup: (props, ctx) => ({ ...LogBaseMap.setup(props, ctx) })
+      setup: (props, ctx) => {
+        watch(
+          () => props.rooms,
+          (rooms) => baseMapRoomsHistory.push(rooms),
+          { immediate: true }
+        )
+        return { ...LogBaseMap.setup(props, ctx) }
+      }
     })
     app.component('LogDailyStatus', {
       props: ['items', 'gameDay', 'logDate', 'loading', 'standalone'],
@@ -254,7 +264,7 @@ describe('LogConsoleView', () => {
           .split(' ')
           .includes(cls)
       )
-    return { root, state, nodes, findByClass }
+    return { root, state, nodes, findByClass, baseMapRoomsHistory }
   }
 
   it('shows Cruise HUD by default with colored daily status dots and opens Console filtered to a warning room when warning pill is clicked', async () => {
@@ -664,5 +674,83 @@ describe('LogConsoleView', () => {
     await nextTick()
     expect(textContent(findByClass('cruise-server-seconds'))).toBe(':05')
     spy.mockRestore()
+  })
+
+  it('uses content-visibility on timeline nodes and caps initial history with a load-more button', async () => {
+    const style = parse(readFileSync(new URL('./LogConsoleView.vue', import.meta.url), 'utf8'))
+      .descriptor.styles[0].content
+    expect(style).toMatch(/\.timeline-node\s*\{[^}]*content-visibility:\s*auto/u)
+    expect(style).toMatch(/\.timeline-group-divider\s*\{[^}]*content-visibility:\s*auto/u)
+
+    const logLines = Array.from({ length: 180 }, (_, idx) => ({
+      id: idx + 1,
+      t: `2026-12-10 10:${String(Math.floor(idx / 60)).padStart(2, '0')}:${String(idx % 60).padStart(2, '0')},000`,
+      level: 'INFO',
+      msg: `测试日志 ${idx + 1}`
+    }))
+    const { findByClass, nodes } = mountConsole({ expanded: true, logLines })
+    await nextTick()
+
+    const loadMore = findByClass('timeline-load-more')
+    expect(loadMore).toBeTruthy()
+    expect(textContent(loadMore)).toContain('30')
+    expect(
+      nodes().filter((n) => String(n.props.class ?? '').includes('timeline-node--past')).length
+    ).toBe(150)
+
+    loadMore.props.onClick()
+    await nextTick()
+    expect(findByClass('timeline-load-more')).toBeUndefined()
+    expect(
+      nodes().filter((n) => String(n.props.class ?? '').includes('timeline-node--past')).length
+    ).toBe(180)
+  })
+
+  it('coalesces rapid log bursts and keeps baseRooms stable across ordinary INFO updates', async () => {
+    const baseLine = (id, level, msg, room = 'room_1_1') => {
+      const t = `2026-12-10 10:00:${String(id % 60).padStart(2, '0')},000`
+      return {
+        id,
+        t,
+        level,
+        msg,
+        text: `${t} ${level} ${msg}`,
+        room
+      }
+    }
+    const { state, findByClass, baseMapRoomsHistory } = mountConsole({
+      expanded: true,
+      logLines: [baseLine(1, 'INFO', '初始日志')]
+    })
+    await nextTick()
+
+    const roomsRefBefore = baseMapRoomsHistory.at(-1)
+    expect(roomsRefBefore).toBeTruthy()
+    expect(roomsRefBefore.room_1_1.warningCount).toBe(0)
+
+    state.logLines = [baseLine(1, 'INFO', '初始日志'), baseLine(2, 'INFO', '第2条')]
+    await nextTick()
+    // 突发内的后续更新应先节流等待 120ms 再同步到时间轴。
+    state.logLines = [
+      baseLine(1, 'INFO', '初始日志'),
+      baseLine(2, 'INFO', '第2条'),
+      baseLine(3, 'INFO', '第3条')
+    ]
+    await nextTick()
+    expect(findByClass('timeline-scroll')).toBeTruthy()
+    expect(textContent(findByClass('timeline-scroll'))).not.toContain('第3条')
+
+    await vi.advanceTimersByTimeAsync(120)
+    await nextTick()
+    expect(textContent(findByClass('timeline-scroll'))).toContain('第3条')
+    expect(baseMapRoomsHistory.at(-1)).toBe(roomsRefBefore)
+
+    // 出现新的告警时，baseRooms 必须更新以反映房间告警状态。
+    await vi.advanceTimersByTimeAsync(120)
+    state.logLines = [...state.logLines, baseLine(4, 'WARNING', '房间异常告警', 'room_1_1')]
+    await nextTick()
+    const roomsRefAfter = baseMapRoomsHistory.at(-1)
+    expect(roomsRefAfter).not.toBe(roomsRefBefore)
+    expect(roomsRefAfter.room_1_1.warningCount).toBe(1)
   })
 })

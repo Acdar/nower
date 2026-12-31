@@ -227,4 +227,44 @@ describe('running log background', () => {
     expect(URL.createObjectURL).not.toHaveBeenCalled()
     expect(Image).not.toHaveBeenCalled()
   })
+
+  it('generates and revokes a pre-blurred background URL using an offscreen canvas', async () => {
+    const drawImage = vi.fn()
+    const ctx = { filter: '', drawImage }
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: vi.fn(() => ctx),
+      toBlob: vi.fn((callback) => callback(new Blob(['blurred'], { type: 'image/webp' })))
+    }
+    vi.stubGlobal('document', { createElement: vi.fn(() => canvas) })
+    vi.stubGlobal(
+      'Image',
+      class {
+        naturalWidth = 1920
+        naturalHeight = 1080
+        decode() {
+          return Promise.resolve()
+        }
+      }
+    )
+    const pinia = createPinia()
+    const store = useLogBackgroundStore(pinia)
+    await store.load()
+    await new Promise((done) => setTimeout(done, 0))
+
+    expect(canvas.width).toBe(480)
+    expect(canvas.height).toBe(270)
+    expect(ctx.filter).toBe('blur(4px)')
+    expect(drawImage).toHaveBeenCalledWith(expect.anything(), -12, -12, 504, 294)
+    expect(store.blurredUrl).toBe('blob:background-1')
+
+    expect(await store.upload(picture())).toBe(true)
+    await new Promise((done) => setTimeout(done, 0))
+    expect(store.blurredUrl).toBe('blob:background-3')
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:background-1')
+
+    disposePinia(pinia)
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:background-3')
+  })
 })

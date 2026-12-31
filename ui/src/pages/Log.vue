@@ -794,6 +794,7 @@ function resize_rail_column(event) {
 
 let latest_screenshot_url = ''
 const screenshotPreview = createScreenshotPreview({
+  interval: () => (is_modern_log.value ? 2000 : 1000),
   getCachedSnapshot: () => workspace.screenshot,
   cacheSnapshot: (snapshot) => {
     workspace.screenshot = snapshot
@@ -1748,9 +1749,13 @@ async function db_delete(keys) {
       :class="{
         'log-bg--waiting': !bg_shown,
         'log-bg--entering': bg_entering,
+        'log-bg--blurred-ready': Boolean(logBackground.blurredUrl),
         'log-bg--expand-rail': !is_modern_log && rail_entry === 'expand'
       }"
-      :style="{ backgroundImage: `url('${logBackground.url}')` }"
+      :style="{
+        backgroundImage: `url('${logBackground.url}')`,
+        '--log-bg-blurred': logBackground.blurredUrl ? `url('${logBackground.blurredUrl}')` : 'none'
+      }"
       aria-hidden="true"
       @animationend.self="finish_bg_entry"
     ></div>
@@ -3609,6 +3614,7 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
   inset: 0;
   z-index: 0;
   overflow: hidden;
+  contain: strict;
   opacity: v-bind(bg_opacity);
   background-repeat: no-repeat;
   background-size: 0 0;
@@ -3703,8 +3709,12 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
       --log-rail-entry 180ms cubic-bezier(0.32, 0.72, 0, 1);
   }
 
-  .home-container--modern .log-bg::before {
+  .home-container--modern .log-bg:not(.log-bg--blurred-ready)::before {
     transition: filter 320ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .home-container--modern .log-bg.log-bg--blurred-ready::after {
+    transition: opacity 320ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .home-container--rail .log-bg {
@@ -3932,7 +3942,25 @@ html[data-window-shell-theme='dark'] .view-options-anchor::before {
   );
 }
 
-.home-container--modern.home-container--console-open .log-bg::before {
+.home-container--modern .log-bg.log-bg--blurred-ready::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background-image: var(--log-bg-blurred);
+  background-repeat: no-repeat;
+  background-size: cover;
+  background-position: v-bind(bg_position);
+  transform: v-bind(bg_transform);
+  transform-origin: v-bind(bg_origin);
+  opacity: 0;
+  pointer-events: none;
+}
+
+.home-container--modern.home-container--console-open .log-bg.log-bg--blurred-ready::after {
+  opacity: 1;
+}
+
+.home-container--modern.home-container--console-open .log-bg:not(.log-bg--blurred-ready)::before {
   filter: blur(10px);
 }
 

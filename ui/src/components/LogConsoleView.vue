@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { NIcon, NPopover } from 'naive-ui'
 import ArrowBackIcon from '@vicons/ionicons5/es/ArrowBackOutline'
 import ChevronForwardIcon from '@vicons/ionicons5/es/ChevronForwardOutline'
@@ -77,9 +77,47 @@ const emit = defineEmits([
   'update:popoverOpen'
 ])
 
+const LOG_THROTTLE_MS = 120
+const INITIAL_TIMELINE_LIMIT = 150
+const TIMELINE_LOAD_STEP = 150
+
 const nowMs = ref(Date.now())
+const throttledLogLines = shallowRef(props.logLines)
 let ticker = null
 let scrollRafId = null
+let logThrottleTimer = null
+let logThrottlePending = false
+
+function flushLogLines() {
+  if (logThrottleTimer) {
+    clearTimeout(logThrottleTimer)
+    logThrottleTimer = null
+  }
+  logThrottlePending = false
+  throttledLogLines.value = props.logLines
+}
+
+watch(
+  () => props.logLines,
+  (lines) => {
+    if (!props.expanded || !Array.isArray(lines) || lines.length === 0) {
+      flushLogLines()
+      return
+    }
+    if (!logThrottleTimer) {
+      throttledLogLines.value = lines
+      logThrottleTimer = setTimeout(() => {
+        logThrottleTimer = null
+        if (logThrottlePending) {
+          logThrottlePending = false
+          throttledLogLines.value = props.logLines
+        }
+      }, LOG_THROTTLE_MS)
+    } else {
+      logThrottlePending = true
+    }
+  }
+)
 
 function restartTicker() {
   if (ticker) {
@@ -118,10 +156,16 @@ onUnmounted(() => {
     cancelAnimationFrame(scrollRafId)
     scrollRafId = null
   }
+  if (logThrottleTimer) {
+    clearTimeout(logThrottleTimer)
+    logThrottleTimer = null
+  }
+  logThrottlePending = false
 })
 
 const searchQuery = ref('')
 const filterMode = ref('all')
+const visibleHistoryLimit = ref(INITIAL_TIMELINE_LIMIT)
 const expandedFoldKeys = ref(new Set())
 const expandedDetailKeys = ref(new Set())
 const toggledForecastKeys = ref(new Set())
@@ -145,11 +189,19 @@ watch(
     nowMs.value = Date.now()
     restartTicker()
     if (open) {
+      flushLogLines()
       dailyPopoverOpen.value = false
       subplanPopoverOpen.value = false
+    } else {
+      visibleHistoryLimit.value = INITIAL_TIMELINE_LIMIT
     }
   }
 )
+
+watch([() => props.selectedRoom, filterMode, searchQuery], () => {
+  visibleHistoryLimit.value = INITIAL_TIMELINE_LIMIT
+  flushLogLines()
+})
 const isWorking = computed(
   () => props.running && !props.maintenancePause && props.workerStatus === 'working'
 )
@@ -212,16 +264,35 @@ const structuredTaskRows = computed(() =>
   queueTaskRows(props.taskList, props.operatorNames, props.plan, false)
 )
 
-const warningSummary = computed(() => scanConsoleWarnings(props.logLines))
+const warningSummary = computed(() => scanConsoleWarnings(throttledLogLines.value))
 const warningCount = computed(() => warningSummary.value.count)
 const latestWarning = computed(() => warningSummary.value.latest)
+
+function warningsSignature(byRoom) {
+  if (!(byRoom instanceof Map) || byRoom.size === 0) return ''
+  return [...byRoom.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([id, info]) => `${id}:${info.count}:${info.latest ?? ''}`)
+    .join('|')
+}
+
+const stableWarningsByRoom = shallowRef(warningSummary.value.byRoom)
+let lastWarningsSignature = warningsSignature(warningSummary.value.byRoom)
+
+watch(warningSummary, (summary) => {
+  const signature = warningsSignature(summary.byRoom)
+  if (signature !== lastWarningsSignature) {
+    lastWarningsSignature = signature
+    stableWarningsByRoom.value = summary.byRoom
+  }
+})
 
 const baseRooms = computed(() => {
   if (!props.expanded) return {}
   return buildBaseMapRooms({
     plan: props.plan,
     roomOperators: props.roomOperators,
-    warningsByRoom: warningSummary.value.byRoom,
+    warningsByRoom: stableWarningsByRoom.value,
     taskRows: structuredTaskRows.value,
     nowMs: baseMapClockMs.value
   })
@@ -229,7 +300,7 @@ const baseRooms = computed(() => {
 
 const consoleLogEntries = computed(() => {
   if (!props.expanded) return []
-  return buildConsoleLogEntries(props.logLines, {
+  return buildConsoleLogEntries(throttledLogLines.value, {
     operatorNames: props.operatorNames,
     facilityPlan: props.plan,
     noiseReduction: props.noiseReduction,
@@ -241,6 +312,31 @@ const consoleLogEntries = computed(() => {
     searchQuery: searchQuery.value
   })
 })
+
+const slicedConsoleHistory = computed(() => {
+  const all = consoleLogEntries.value
+  if (all.length <= visibleHistoryLimit.value) {
+    return { entries: all, hiddenCount: 0 }
+  }
+  const start = all.length - visibleHistoryLimit.value
+  const tail = all.slice(start)
+  let hiddenCount = 0
+  let precedingGroup = null
+  for (let i = 0; i < start; i += 1) {
+    if (all[i].kind === 'group') precedingGroup = all[i]
+    else hiddenCount += 1
+  }
+  const entries =
+    tail[0]?.kind !== 'group' && precedingGroup ? [precedingGroup, ...tail] : tail
+  return { entries, hiddenCount }
+})
+
+const visibleConsoleLogEntries = computed(() => slicedConsoleHistory.value.entries)
+const hiddenConsoleLogCount = computed(() => slicedConsoleHistory.value.hiddenCount)
+
+function showMoreHistory() {
+  visibleHistoryLimit.value += TIMELINE_LOAD_STEP
+}
 
 const futureTasks = computed(() => {
   if (!props.expanded) return []
@@ -258,7 +354,7 @@ const nextTaskSummary = computed(() => {
 })
 
 const latestNotableLog = computed(() => {
-  if (!props.expanded) return findLatestNotableLog(props.logLines)
+  if (!props.expanded) return findLatestNotableLog(throttledLogLines.value)
   const reversed = [...consoleLogEntries.value].reverse()
   return (
     reversed.find((entry) => entry.kind === 'log' && !entry.fastCalc && !entry.scene) ??
@@ -342,9 +438,9 @@ watch(
     props.autoScroll,
     props.expanded,
     props.activeTab,
-    consoleLogEntries.value.length,
-    consoleLogEntries.value.at(-1)?.repeatCount ?? 0,
-    consoleLogEntries.value.at(-1)?.count ?? 0
+    visibleConsoleLogEntries.value.length,
+    visibleConsoleLogEntries.value.at(-1)?.repeatCount ?? 0,
+    visibleConsoleLogEntries.value.at(-1)?.count ?? 0
   ],
   ([follow, open, tab]) => {
     if (!follow || !open) return
@@ -789,7 +885,17 @@ watch(
                 {{ selectedRoom ? '该房间暂无匹配日志' : '暂无日志记录' }}
               </div>
 
-              <template v-for="entry in consoleLogEntries" :key="entry.key">
+              <button
+                v-if="hiddenConsoleLogCount > 0"
+                type="button"
+                class="timeline-load-more"
+                @click="showMoreHistory"
+              >
+                加载更早的 {{ Math.min(TIMELINE_LOAD_STEP, hiddenConsoleLogCount) }} 条（共隐藏
+                {{ hiddenConsoleLogCount }} 条）
+              </button>
+
+              <template v-for="entry in visibleConsoleLogEntries" :key="entry.key">
                 <div
                   v-if="entry.kind === 'group'"
                   class="timeline-group-divider"
@@ -2116,11 +2222,32 @@ watch(
   height: 18px;
   padding: 2px 0 2px 22px;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 18px;
   color: var(--mower-text-muted);
   font-size: 11px;
   font-weight: 600;
   user-select: none;
   -webkit-user-select: none;
+}
+
+.timeline-load-more {
+  align-self: flex-start;
+  margin: 2px 0 6px 22px;
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--mower-border, #e2e4ea) 80%, transparent);
+  background: color-mix(in srgb, var(--mower-control-surface, #f5f2ec) 76%, transparent);
+  color: var(--mower-text-muted);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.timeline-load-more:hover {
+  color: var(--mower-text);
+  border-color: color-mix(in srgb, var(--mower-primary, #8b2942) 40%, transparent);
 }
 
 .timeline-group-label {
@@ -2147,6 +2274,8 @@ watch(
   position: relative;
   padding: 1px 0 1px 22px;
   contain: layout style;
+  content-visibility: auto;
+  contain-intrinsic-size: auto 26px;
 }
 
 .timeline-node--nested {

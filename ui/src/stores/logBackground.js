@@ -23,6 +23,8 @@ export const useLogBackgroundStore = defineStore('log-background', () => {
   // 已下载并解码完成的背景图地址。运行日志页在它与 url 相同后才显示背景，
   // 避免先闪过默认图再换成自定义图，或图片边下载边显示。
   const readyUrl = ref('')
+  // 离屏小尺寸预模糊后的背景图地址，供展开控制台时以纯 opacity 过渡代替实时全屏 blur。
+  const blurredUrl = ref('')
   let loading = null
   let preparingUrl
   let disposed = false
@@ -34,28 +36,81 @@ export const useLogBackgroundStore = defineStore('log-background', () => {
     if (previous) URL.revokeObjectURL(previous)
   }
 
+  function replaceBlurred(nextUrl) {
+    const previous = blurredUrl.value
+    blurredUrl.value = nextUrl || ''
+    if (previous) URL.revokeObjectURL(previous)
+  }
+
+  function canPreBlur(image) {
+    return (
+      typeof document !== 'undefined' &&
+      typeof document.createElement === 'function' &&
+      image?.naturalWidth > 0 &&
+      image?.naturalHeight > 0
+    )
+  }
+
+  async function createBlurredBackground(image) {
+    const maxEdge = 480
+    const scale = Math.min(1, maxEdge / Math.max(image.naturalWidth, image.naturalHeight))
+    const width = Math.max(1, Math.round(image.naturalWidth * scale))
+    const height = Math.max(1, Math.round(image.naturalHeight * scale))
+    const canvas = document.createElement('canvas')
+    canvas.width = width
+    canvas.height = height
+    const ctx = canvas.getContext?.('2d')
+    if (!ctx || !('filter' in ctx) || typeof canvas.toBlob !== 'function') return ''
+    try {
+      ctx.filter = 'blur(4px)'
+      ctx.drawImage(image, -12, -12, width + 24, height + 24)
+      let blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/webp', 0.82))
+      if (!blob) {
+        blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'))
+      }
+      return blob ? URL.createObjectURL(blob) : ''
+    } catch {
+      return ''
+    }
+  }
+
   async function prepare() {
     const target = url.value
     if (disposed || readyUrl.value === target || preparingUrl === target) return
     preparingUrl = target
+    let nextBlurred = ''
     if (typeof Image === 'function') {
       const image = new Image()
+      let decoded = false
       try {
         if (image.decode) {
           image.src = target
           await image.decode()
+          decoded = true
         } else {
           await new Promise((done) => {
-            image.onload = image.onerror = done
+            image.onload = () => {
+              decoded = true
+              done()
+            }
+            image.onerror = done
             image.src = target
           })
         }
       } catch {
         // 解码失败时照常交给 CSS 背景显示，不让背景一直隐藏。
       }
+      if (decoded && !disposed && url.value === target && canPreBlur(image)) {
+        nextBlurred = await createBlurredBackground(image)
+      }
     }
     if (preparingUrl === target) preparingUrl = undefined
-    if (!disposed && url.value === target) readyUrl.value = target
+    if (!disposed && url.value === target) {
+      replaceBlurred(nextBlurred)
+      readyUrl.value = target
+    } else if (nextBlurred) {
+      URL.revokeObjectURL(nextBlurred)
+    }
   }
 
   function accept(response) {
@@ -150,6 +205,7 @@ export const useLogBackgroundStore = defineStore('log-background', () => {
   onScopeDispose(() => {
     disposed = true
     if (customUrl.value) URL.revokeObjectURL(customUrl.value)
+    if (blurredUrl.value) URL.revokeObjectURL(blurredUrl.value)
   })
 
   function setTheme(value) {
@@ -157,5 +213,18 @@ export const useLogBackgroundStore = defineStore('log-background', () => {
     if (loaded.value && !customUrl.value) void prepare()
   }
 
-  return { customUrl, url, readyUrl, theme, setTheme, loaded, busy, error, load, upload, reset }
+  return {
+    customUrl,
+    url,
+    readyUrl,
+    blurredUrl,
+    theme,
+    setTheme,
+    loaded,
+    busy,
+    error,
+    load,
+    upload,
+    reset
+  }
 })

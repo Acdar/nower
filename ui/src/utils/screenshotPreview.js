@@ -87,7 +87,8 @@ export function createScreenshotPreview({
       if (previousUrl === replacedUrl) releasePrevious()
       if (active && generation === currentGeneration) {
         controller = null
-        timer = setTimeout(() => poll(currentGeneration), interval)
+        const delay = typeof interval === 'function' ? interval() : interval
+        timer = setTimeout(() => poll(currentGeneration), delay)
       }
     }
   }
