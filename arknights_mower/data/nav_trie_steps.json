@@ -225,19 +225,99 @@
       ]
     },
     "AP-5": {
-      "updated_at": "2026-10-02T01:57:01",
+      "updated_at": "2026-12-27T11:08:32",
       "stage_type": "DAILY",
       "success": true,
       "steps": [
         {
-          "action": "tap",
+          "action": "swipe",
           "payload": {
-            "pos": [
-              1452,
-              145
+            "start": [
+              1400,
+              540
             ],
-            "text": "AP-5",
-            "success": true
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
           }
         }
       ]
@@ -616,6 +696,135 @@
           }
         }
       ]
+    },
+    "DS-6": {
+      "updated_at": "2026-12-05T08:00:01",
+      "stage_type": "UNKNOWN",
+      "success": true,
+      "steps": [
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              500,
+              540
+            ],
+            "vector": [
+              800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "tap",
+          "payload": {
+            "pos": [
+              1823,
+              352
+            ],
+            "text": "DS-6",
+            "success": true
+          }
+        }
+      ]
+    },
+    "DS-7": {
+      "updated_at": "2026-12-05T07:56:27",
+      "stage_type": "UNKNOWN",
+      "success": true,
+      "steps": [
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        }
+      ]
     }
   },
   "patterns": {
@@ -797,20 +1006,100 @@
       ]
     },
     "AP-*": {
-      "updated_at": "2026-10-02T01:57:01",
+      "updated_at": "2026-12-27T11:08:32",
       "stage_type": "DAILY",
       "source_stage": "AP-5",
       "success": true,
       "steps": [
         {
-          "action": "tap",
+          "action": "swipe",
           "payload": {
-            "pos": [
-              1452,
-              145
+            "start": [
+              1400,
+              540
             ],
-            "text": "AP-5",
-            "success": true
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              1400,
+              540
+            ],
+            "vector": [
+              -800,
+              0
+            ]
           }
         }
       ]
@@ -1188,6 +1477,38 @@
               743
             ],
             "text": "TL-8",
+            "success": true
+          }
+        }
+      ]
+    },
+    "DS-*": {
+      "updated_at": "2026-12-05T08:00:01",
+      "stage_type": "UNKNOWN",
+      "source_stage": "DS-6",
+      "success": true,
+      "steps": [
+        {
+          "action": "swipe",
+          "payload": {
+            "start": [
+              500,
+              540
+            ],
+            "vector": [
+              800,
+              0
+            ]
+          }
+        },
+        {
+          "action": "tap",
+          "payload": {
+            "pos": [
+              1823,
+              352
+            ],
+            "text": "DS-6",
             "success": true
           }
         }
